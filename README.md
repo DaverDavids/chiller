@@ -51,7 +51,7 @@ Both breathing paces are set on the web page. Running is always faster than off.
   running: Both to Pump, or Both to Chiller. If the new position adds something,
   everything stops, the capacitor drains, and it all starts together: Pump to
   Both, Chiller to Both, Pump to Chiller, Chiller to Pump.
-- **Capacitor fault.** If it does not charge within 30 seconds, the pump and
+- **Capacitor fault.** If it does not charge within 5 seconds, the pump and
   compressor are stopped. The fault stays until the switch is turned to Off or it
   is cleared on the web page, and for at least 5 seconds. The last fault stays listed under
   Setup and diagnostics until a restart.

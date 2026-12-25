@@ -55,7 +55,7 @@ const int PIN_LED        = 21;  // red status LEDs, PWM, HIGH = lit
 const unsigned long DEBOUNCE_MS          = 100;    // switch and timer contact
 const unsigned long MODE_DELAY_MS        = 2000;   // switch moved -> outputs follow
 const unsigned long TIMER_GRACE_MS       = 120000; // keep a live run going after the timer ends
-const unsigned long CHARGE_TIMEOUT_MS    = 30000;  // capacitor must charge within this
+const unsigned long CHARGE_TIMEOUT_MS    = 5000;   // capacitor must charge within this
 const unsigned long DRAINED_STEADY_MS    = 1000;   // must read drained this long, so a glitch cannot start it
 const unsigned long DISCHARGE_WARN_MS    = 10000;  // say so if draining takes longer
 const unsigned long FAULT_REST_MS        = 5000;   // a fault cannot be cleared sooner
