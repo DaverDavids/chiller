@@ -59,12 +59,20 @@ section,details{background:var(--card);border-radius:14px;padding:16px;margin-to
 
 #state{font-size:2rem;font-weight:700;line-height:1.15;letter-spacing:-.01em}
 #detail{margin-top:4px;min-height:1.45em}
-#modes{display:grid;grid-template-columns:repeat(4,1fr);margin:18px 0 10px;padding:0;list-style:none}
-#modes li{display:flex;flex-direction:column;align-items:center;gap:9px;padding:10px 0;color:var(--dim);border-top:2px solid var(--line)}
+/* Laid out like the knob: Off top, Pump right, Chiller bottom, Both left */
+#modes{display:grid;grid-template:"both off pump" auto "both knob pump" auto "both chill pump" auto/1fr auto 1fr;
+ align-items:center;justify-items:center;gap:12px 14px;margin:18px auto 14px;padding:0;max-width:21rem;list-style:none}
+#modes li{display:flex;flex-direction:column;align-items:center;gap:8px;color:var(--dim)}
+#modes li:nth-child(1){grid-area:off;flex-direction:column-reverse}
+#modes li:nth-child(2){grid-area:pump;justify-self:start;flex-direction:row}
+#modes li:nth-child(3){grid-area:chill}
+#modes li:nth-child(4){grid-area:both;justify-self:end;flex-direction:row-reverse}
 #modes .lamp{width:20px;height:20px}
 #modes .on,#modes .wait,#modes .held{color:var(--ink);font-weight:650}
-#modes .on{border-color:var(--on)}
-#modes .wait,#modes .held{border-color:var(--wait)}
+#knob{grid-area:knob;width:104px;height:104px;border-radius:50%;background:var(--bg);border:2px solid var(--line);position:relative;transition:transform .25s}
+#knob::after{content:"";position:absolute;left:50%;top:8px;width:8px;height:36px;margin-left:-4px;border-radius:4px;background:var(--ink)}
+#knob.lost::after{display:none}
+@media(prefers-reduced-motion:reduce){#knob{transition:none}}
 
 .note{border-radius:14px;padding:14px 16px;margin-top:12px;background:var(--waitbg)}
 .note.err{background:var(--badbg)}
@@ -98,6 +106,8 @@ input{font:inherit;width:6rem;height:44px;padding:0 10px;border-radius:10px;bord
 .msg{font-size:.9rem}.msg.ok{color:var(--on)}.msg.err{color:var(--bad)}
 summary{font-weight:650;cursor:pointer;min-height:28px}
 details h2{margin-top:22px}
+#drainTime{font-size:2rem;font-weight:700;margin-top:8px}
+button.main:disabled{background:transparent}
 dl{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin:12px 0 0}
 dt{color:var(--dim)}dd{margin:0;text-align:right}
 a{color:var(--act)}
@@ -108,7 +118,7 @@ a{color:var(--act)}
 <section>
   <h1 id="state">Connecting</h1>
   <p id="detail" class="num" role="status"></p>
-  <ul id="modes"><li><i class="lamp"></i>Off</li><li><i class="lamp"></i>Pump</li><li><i class="lamp"></i>Chiller</li><li><i class="lamp"></i>Both</li></ul>
+  <ul id="modes"><li><i class="lamp"></i>Off</li><li><i class="lamp"></i>Pump</li><li><i class="lamp"></i>Chiller</li><li><i class="lamp"></i>Both</li><li id="knob" aria-hidden="true"></li></ul>
   <p class="dim">Follows the switch on the machine.</p>
 </section>
 
@@ -126,7 +136,6 @@ a{color:var(--act)}
   <div class="gauge"><div id="fill"></div>
     <div class="mark" id="mLow"><span></span></div><div class="mark" id="mHigh"><span></span></div></div>
   <p>Now <b id="capNow" class="num"></b> <span id="capDoing" class="dim"></span></p>
-  <p class="dim num" id="lastDrain"></p>
   <form id="capForm">
     <div class="field"><label for="high">Start compressor at</label><input id="high" type="number" inputmode="decimal" step="0.01" min="0" max="3.3" required><span class="unit">V</span></div>
     <div class="field"><label for="low">Counts as drained at</label><input id="low" type="number" inputmode="decimal" step="0.01" min="0" max="3.3" required><span class="unit">V</span></div>
@@ -136,6 +145,11 @@ a{color:var(--act)}
 
 <details>
   <summary>Setup and diagnostics</summary>
+  <h2>Time the capacitor</h2>
+  <p class="dim">How long it takes to drain is the wait between compressor runs. The compressor stays off during this.</p>
+  <p id="drainTime" class="num"></p>
+  <p id="drainText" class="num"></p>
+  <div class="save"><button type="button" class="main" id="drainBtn"></button><span class="msg err" id="drainWhy" role="status"></span></div>
   <h2>Pump current cutoff</h2>
   <p class="dim">Stops the pump if the 12 V current reading goes above this. The reading is not calibrated, so set it a little above the highest normal reading. 0 turns the cutoff off until the next restart.</p>
   <dl class="num"><dt>Reading now</dt><dd id="rail"></dd><dt>Highest seen</dt><dd id="peak"></dd><dt>Times the pump was cut</dt><dd id="trips"></dd></dl>
@@ -274,6 +288,14 @@ function rowText(id, s) {
   return s[id] ? 'On' : 'Off';
 }
 
+// Point at the switch position, turning the short way round.
+var angle = 0;
+function turnKnob(s) {
+  angle += ((s.selected * 90 - angle) % 360 + 540) % 360 - 180;
+  $('knob').style.transform = 'rotate(' + angle + 'deg)';
+  cls($('knob'), s.switchFault ? 'lost' : '');
+}
+
 function render() {
   var s = S;
   if (!s) return;
@@ -282,7 +304,8 @@ function render() {
   text($('detail'), h[1]);
 
   var running = s.pump || s.compressor || s.phase === 1 || s.draining;
-  [].forEach.call($('modes').children, function (li, i) {
+  turnKnob(s);
+  [].forEach.call(document.querySelectorAll('#modes li:not(#knob)'), function (li, i) {
     var c = '';
     if (s.selected !== s.mode) c = i === s.selected ? 'wait' : '';
     else if (i === s.mode && !s.switchFault) c = i === 0 || running ? 'on' : 'held';
@@ -294,7 +317,7 @@ function render() {
   var off = !s.selected && !s.mode && !s.switchFault;
   text($('testHint'), !off ? 'Turn the switch to Off to test outputs one at a time.'
     : s.timer ? 'Test one at a time. Each test stops by itself.'
-    : 'Test one at a time. Wind the timer to test the pump, compressor or charging.');
+    : 'Test one at a time. Wind the timer to test the pump or compressor.');
   OUTPUTS.forEach(function (o) {
     var row = o.row, testing = s.test === o[0], b = row.lastChild;
     var lit = o[2] === 'lights' ? (s.mode || s.selected || testing) : o[2] ? s[o[2]] : testing;
@@ -316,8 +339,16 @@ function render() {
   text($('capNow'), volts(s.capV));
   text($('capDoing'), s.charge ? 'charging' : s.drainMs ? 'draining for ' + span(s.drainMs)
     : s.capV > s.capLowV ? 'not drained yet' : 'drained');
-  text($('lastDrain'), 'Last drain took ' + (s.lastDrainMs ? (s.lastDrainMs / 1000).toFixed(1) + ' s' : '(not measured yet)')
-    + '. This is the wait between compressor runs.');
+  var timing = s.test === 'charge';
+  text($('drainTime'), timing ? volts(s.capV) : s.drainMs ? (s.drainMs / 1000).toFixed(1) + ' s'
+    : s.lastDrainMs ? (s.lastDrainMs / 1000).toFixed(1) + ' s' : volts(s.capV));
+  text($('drainText'), timing ? 'Charging. Stop when the voltage levels off, or it stops in ' + secs(s.testMs) + '.'
+    : s.drainMs ? 'Draining, now ' + volts(s.capV) + '. Done at ' + volts(s.capLowV) + '.'
+    : s.charge ? 'Charging with the compressor.'
+    : s.lastDrainMs ? 'Last drain, from ' + volts(s.drainFromV) + ' to ' + volts(s.capLowV) + '.' : 'Not timed yet.');
+  text($('drainBtn'), timing ? 'Stop and time the drain' : 'Charge capacitor');
+  $('drainBtn').disabled = !timing && !!s.blocked.charge;
+  text($('drainWhy'), timing ? '' : s.blocked.charge);
   fill('low', s.capLowV.toFixed(2)); fill('high', s.capHighV.toFixed(2));
   fill('volts', s.pumpLimitV.toFixed(2)); fill('hz', s.buzzerHz);
 
@@ -347,6 +378,9 @@ function form(id, url, fields) {
 form('capForm', '/api/capacitor', ['low', 'high']);
 form('pumpForm', '/api/pumplimit', ['volts']);
 form('buzzForm', '/api/buzzer', ['hz']);
+$('drainBtn').onclick = function () {
+  post('/api/test', { name: S && S.test === 'charge' ? '' : 'charge' }).then(function (e) { if (e) text($('drainWhy'), e); });
+};
 $('peakReset').onclick = function () { post('/api/peakreset'); };
 
 // ---- polling: one request at a time ----

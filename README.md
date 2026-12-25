@@ -66,16 +66,15 @@ pins. Do not write them anywhere else.
 
 Open `http://chiller.local/` or the device IP.
 
-- **Top:** the state in words, and which of the four positions is selected or on.
+- **Top:** the state in words, and a dial that points the same way as the knob: Off
+  up, Pump right, Chiller down, Both left.
 - **Outputs:** what is on, with a Test button for each. Tests run one at a time,
-  only with the switch at Off, and stop by themselves. The pump, compressor and
-  capacitor charging tests also need the timer on. The compressor test goes
+  only with the switch at Off, and stop by themselves. The pump and
+  compressor tests also need the timer on. The compressor test goes
   through every compressor lockout.
-- **Capacitor voltage:** the live voltage and the two levels, saved in flash. The
-  charging test charges the capacitor without closing the contacts, which is the
-  easy way to see what voltage it reaches before choosing the upper level. "Last
-  drain took" is the measured rest between runs.
-- **Setup and diagnostics:** pump current cutoff, beep pitch, last fault, last
+- **Capacitor voltage:** the live voltage and the two levels, saved in flash.
+- **Setup and diagnostics:** charge the capacitor (compressor contacts stay open,
+  no timer needed) and time how long it takes to drain. Also pump current cutoff, beep pitch, last fault, last
   restart and WiFi.
 
 If the saved network cannot be reached, the device opens an access point named
