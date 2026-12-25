@@ -1,0 +1,6 @@
+Name a run by its start time, as shown in the chart table. Then run Update chart.bat.
+
+2026-09-24 13:43 = Fridge
+2026-09-24 21:00 = Freezer
+2026-11-21 14:23 = Partial run 1
+2026-11-21 22:22 = Partial run 2
