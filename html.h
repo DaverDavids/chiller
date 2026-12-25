@@ -1,555 +1,368 @@
 #pragma once
 #include <Arduino.h>
 
-// Captive-portal WiFi configuration page
-const char PAGE_CONFIG[] PROGMEM = R"====(
-<!DOCTYPE html>
-<html>
-<head><title>Chiller Setup</title></head>
-<body>
-<h2>Chiller WiFi Setup</h2>
+// WiFi setup page. Shown at / on the access point, and at /wifi otherwise.
+const char PAGE_WIFI[] PROGMEM = R"====(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Chiller WiFi</title>
+<style>
+:root{color-scheme:light dark}
+body{font:17px/1.45 system-ui,sans-serif;max-width:24rem;margin:0 auto;padding:1.5rem}
+label{display:block;margin:1rem 0 .3rem}
+input,button{font:inherit;width:100%;box-sizing:border-box;padding:.7rem;border-radius:8px;border:1px solid #8888}
+button{margin-top:1.5rem;background:#17607a;color:#fff;border:0}
+</style></head><body>
+<h1>Chiller WiFi</h1>
 <form action="/save" method="POST">
-  SSID: <input type="text" name="ssid"><br>
-  Password: <input type="password" name="pass"><br>
-  <input type="submit" value="Save &amp; Reboot">
+<label for="s">Network name</label><input id="s" name="ssid" maxlength="32" required autocapitalize="none">
+<label for="p">Password</label><input id="p" name="pass" type="password" maxlength="63">
+<button>Save and connect</button>
 </form>
-</body>
-</html>
+<p><a href="/control">Open chiller controls</a></p>
+</body></html>
 )====";
 
-// Normal-operation status/control page.
-// Pulls live values from /status (JSON) every second and lets you drive
-// the non-safety-critical outputs directly for testing. The compressor
-// test toggle only sets the DEMAND flag - it still has to pass the ADC
-// safety check every loop, so you can use it to verify the interlock.
-const char PAGE_STATUS[] PROGMEM = R"====(
-<!DOCTYPE html>
-<html>
-<head>
-<title>Chiller Control</title>
+const char PAGE_WIFI_SAVED[] PROGMEM = R"====(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Chiller WiFi</title><style>:root{color-scheme:light dark}body{font:17px/1.45 system-ui,sans-serif;max-width:24rem;margin:0 auto;padding:1.5rem}</style></head>
+<body><h1>Saved</h1>
+<p>The chiller is connecting now. Join that same network, then open <a href="http://chiller.local/">chiller.local</a>.</p>
+<p>If it cannot connect, the "chiller" network stays available so you can try again.</p>
+</body></html>
+)====";
+
+// Main page. Polls /api/status and changes things with POSTs to /api/*.
+const char PAGE_MAIN[] PROGMEM = R"====(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Chiller</title>
 <style>
-  body { font-family: sans-serif; max-width: 480px; margin: 20px auto; }
-  table { width: 100%; border-collapse: collapse; margin-bottom: 16px; }
-  td { padding: 4px 6px; border-bottom: 1px solid #ddd; }
-  .ok { color: green; font-weight: bold; }
-  .bad { color: #b00; font-weight: bold; }
-  .gpio { color: #777; font-family: monospace; font-size: 11px; white-space: nowrap; }
-  button { margin: 2px; padding: 6px 10px; }
-  h3 { margin-top: 24px; }
-  input[type=number] { width: 70px; padding: 4px; }
-  .card { border: 1px solid #ddd; border-radius: 6px; padding: 10px; margin-bottom: 16px; }
-  .dialwrap { display: flex; align-items: center; gap: 14px; }
-  .dialwrap svg { flex: 0 0 auto; }
-  .dialInfo { font-size: 13px; line-height: 1.5; }
-  .posLabel { font-size: 11px; fill: #999; font-family: monospace; text-anchor: middle; }
-  .posLabel.active { font-size: 20px; font-weight: bold; fill: #000; }
-  .needle { transform-origin: 70px 70px; }
-  .dialcard.off { border-color: #d33; }
-  .modeOFF { color: #666; }
-  .modePUMP_ONLY { color: #c0392b; font-weight: bold; }
-  .modeCHILLER_ONLY { color: #1f6fd0; font-weight: bold; }
-  .modeBOTH { color: #a335b0; font-weight: bold; }
-  #setMsg { font-size: 12px; margin-left: 6px; }
-</style>
-</head>
-<body>
-<h2>Chiller Status</h2>
+:root{color-scheme:light dark;
+ --bg:#eef2f3;--card:#fff;--ink:#14252c;--dim:#566870;--line:#d5dee1;--unlit:#c3ced2;
+ --on:#12805c;--wait:#b86a00;--bad:#b3261e;--badbg:#fbe9e7;--waitbg:#fdf1dd;--act:#17607a;--acton:#fff}
+@media(prefers-color-scheme:dark){:root{
+ --bg:#0e1719;--card:#182427;--ink:#e6eef0;--dim:#9bb0b6;--line:#2b3b40;--unlit:#3b4d53;
+ --on:#3ecf9a;--wait:#ffb547;--bad:#ff8a80;--badbg:#3a1d1b;--waitbg:#35291a;--act:#7cc6de;--acton:#0e1719}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:34rem;margin:0 auto;padding:16px 16px 40px}
+h1,h2,p{margin:0}
+h2{font-size:1.05rem;font-weight:650}
+section,details{background:var(--card);border-radius:14px;padding:16px;margin-top:12px}
+.dim{color:var(--dim);font-size:.9rem}
+.lamp{width:14px;height:14px;border-radius:50%;background:var(--unlit);flex:none}
+.on .lamp{background:var(--on);box-shadow:0 0 0 4px color-mix(in srgb,var(--on) 25%,transparent)}
+.wait .lamp{background:var(--wait);animation:flash .4s steps(1) infinite}
+.held .lamp{background:var(--wait)}
+.bad .lamp{background:var(--bad)}
+@keyframes flash{50%{background:var(--unlit)}}
+@media(prefers-reduced-motion:reduce){.wait .lamp{animation:none}}
 
-<div class="card" id="dialCard">
-  <div class="dialwrap">
-    <svg width="150" height="150" viewBox="0 0 140 140" id="dial">
-      <circle cx="70" cy="70" r="62" fill="#fafafa" stroke="#ccc"></circle>
-      <circle cx="70" cy="70" r="46" fill="none" stroke="#eee"></circle>
-      <polygon id="dialArrow" points="70,20 62,34 78,34" fill="#666" opacity="0"></polygon>
-      <g id="needle" class="needle">
-        <polygon points="70,30 63,52 77,52" fill="#333"></polygon>
-      </g>
-      <circle cx="70" cy="70" r="7" fill="#333"></circle>
-      <text class="posLabel" id="pos1" x="70"  y="18" text-anchor="middle">1</text>
-      <text class="posLabel" id="pos2" x="128" y="75" text-anchor="middle">2</text>
-      <text class="posLabel" id="pos3" x="70"  y="134" text-anchor="middle">3</text>
-      <text class="posLabel" id="pos4" x="12"  y="75" text-anchor="middle">4</text>
-    </svg>
-    <div class="dialInfo">
-      <div>Selected: <b id="dialPos">-</b></div>
-      <div>Mode: <b id="dialMode">-</b></div>
-      <div id="dialPending" style="color:#888;font-size:11px"></div>
-      <div style="color:#888;font-size:11px">up=1 off, right=2 pump,<br>down=3 chiller, left=4 both</div>
-    </div>
-  </div>
-</div>
+#state{font-size:2rem;font-weight:700;line-height:1.15;letter-spacing:-.01em}
+#detail{margin-top:4px;min-height:1.45em}
+#modes{display:grid;grid-template-columns:repeat(4,1fr);margin:18px 0 10px;padding:0;list-style:none}
+#modes li{display:flex;flex-direction:column;align-items:center;gap:9px;padding:10px 0;color:var(--dim);border-top:2px solid var(--line)}
+#modes .lamp{width:20px;height:20px}
+#modes .on,#modes .wait,#modes .held{color:var(--ink);font-weight:650}
+#modes .on{border-color:var(--on)}
+#modes .wait,#modes .held{border-color:var(--wait)}
 
-<table id="statusTable"></table>
+.note{border-radius:14px;padding:14px 16px;margin-top:12px;background:var(--waitbg)}
+.note.err{background:var(--badbg)}
+.note b{display:block}
+.note button{margin-top:10px}
 
-<h3>Calibration</h3>
+.rows{margin-top:8px}
+.row{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--line);min-height:52px}
+.row:first-child{border-top:0}
+.row>span:nth-child(2){flex:1;min-width:0}
+.row small{display:block;color:var(--dim);font-size:.85rem}
+.num{font-variant-numeric:tabular-nums}
 
-<div id="calWarn"></div>
+button{font:inherit;font-weight:600;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--act);background:transparent;color:var(--act);cursor:pointer}
+button.main{background:var(--act);color:var(--acton)}
+button:disabled{border-color:var(--line);color:var(--dim);background:transparent;cursor:default}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid var(--act);outline-offset:2px}
+.row button{min-width:84px}
 
-<div class="card">
-  <div style="font-weight:bold;margin-bottom:4px">Live readings</div>
-  <div style="color:#888;font-size:11px;margin-bottom:6px">
-    The volts figures come from a placeholder divider, so treat the
-    <b>raw counts</b> as the number to write down. Record the counts in each state
-    below, then fit CURRENT_SENSE_DIVIDER to them in the sketch.
-  </div>
-  <div id="calLive"></div>
-</div>
+.gauge{position:relative;height:16px;border-radius:8px;background:var(--bg);margin:34px 0 30px}
+#fill{height:100%;border-radius:8px;background:var(--act);width:0}
+.mark{position:absolute;top:-5px;bottom:-5px;width:2px;background:var(--ink)}
+.mark span{position:absolute;left:50%;transform:translateX(-50%);white-space:nowrap;font-size:.8rem;color:var(--dim)}
+#mLow span{top:100%;margin-top:2px}
+#mHigh span{bottom:100%;margin-bottom:2px}
+.field{display:flex;align-items:center;gap:10px;margin-top:10px}
+.field label{flex:1}
+input{font:inherit;width:6rem;height:44px;padding:0 10px;border-radius:10px;border:1px solid var(--dim);background:var(--bg);color:var(--ink)}
+.unit{width:1.6rem;color:var(--dim)}
+.save{display:flex;align-items:center;gap:12px;margin-top:14px}
+.msg{font-size:.9rem}.msg.ok{color:var(--on)}.msg.err{color:var(--bad)}
+summary{font-weight:650;cursor:pointer;min-height:28px}
+details h2{margin-top:22px}
+dl{display:grid;grid-template-columns:auto 1fr;gap:6px 16px;margin:12px 0 0}
+dt{color:var(--dim)}dd{margin:0;text-align:right}
+a{color:var(--act)}
+.offline section,.offline details{opacity:.45}
+</style></head>
+<body><main>
 
-<div class="card">
-  <div style="font-weight:bold;margin-bottom:4px">Capacitor sense (GPIO0)</div>
-  <div>
-    Discharged at or below
-    <input type="number" id="vdis" step="0.01" min="0" max="3.3"> V
-    <span class="gpio" id="acdis"></span>
-  </div>
-  <div style="margin-top:6px">
-    Charged at or above
-    <input type="number" id="vchg" step="0.01" min="0" max="3.3"> V
-    <span class="gpio" id="acchg"></span>
-  </div>
-  <div style="margin-top:8px">
-    <button onclick="saveThresholds()">Save capacitor</button>
-    <span id="setMsg"></span>
-  </div>
-  <div style="color:#888;font-size:11px;margin-top:8px">
-    The gap between the two is the hysteresis band - the firmware refuses a
-    pair closer than the minimum, because the contacts must never be able to
-    close on a charged capacitor.
-  </div>
-</div>
+<section>
+  <h1 id="state">Connecting</h1>
+  <p id="detail" class="num" role="status"></p>
+  <ul id="modes"><li><i class="lamp"></i>Off</li><li><i class="lamp"></i>Pump</li><li><i class="lamp"></i>Chiller</li><li><i class="lamp"></i>Both</li></ul>
+  <p class="dim">Follows the switch on the machine.</p>
+</section>
 
-<div class="card">
-  <div style="font-weight:bold;margin:0 0 4px">12V current sense (GPIO2)</div>
-  <div style="color:#888;font-size:11px;margin-bottom:6px">
-    Rail monitor: fan + pump. Ceiling = pump stall. Floor = fan turning.
-    Set either to <b>0</b> to disable that check while you measure - a guessed
-    threshold otherwise cuts the pump every few seconds and ruins the reading.
-    The pump ceiling is <b>never saved</b> at 0, so a reboot always re-arms it.
-  </div>
-  <div>
-    Pump stall ceiling
-    <input type="number" id="vcur" step="0.01" min="0" max="3.3"> V
-    <span class="gpio" id="acccur"></span>
-  </div>
-  <div style="margin-top:6px">
-    Fan running floor
-    <input type="number" id="vfan" step="0.01" min="0" max="3.3"> V
-    <span class="gpio" id="accfan"></span>
-  </div>
-  <div style="margin-top:8px">
-    <button onclick="saveCurrentLimit()">Save ceiling</button>
-    <button onclick="saveFanFloor()">Save floor</button>
-    <button onclick="disableCurrentChecks()">Disable both to calibrate</button>
-    <span id="cmsg"></span>
-  </div>
+<div id="notes"></div>
 
-  <div style="margin-top:12px;border-top:1px solid #333;padding-top:8px">
-    <div style="font-weight:bold;margin-bottom:4px">Peak hold since reset</div>
-    <div id="calPeak"></div>
-    <div style="margin-top:6px">
-      <button onclick="resetCapture()">Reset capture</button>
-    </div>
-    <div style="color:#888;font-size:11px;margin-top:6px">
-      A stall is a fast transient - the averaged sample may only cross the
-      threshold for a few loops. This holds the highest and lowest counts seen
-      since the last reset, so a pump start spike can be read back afterwards.
-    </div>
-  </div>
-</div>
+<section>
+  <h2>Outputs</h2>
+  <p class="dim" id="testHint"></p>
+  <div class="rows" id="outputs"></div>
+</section>
 
-<h3>Fan test</h3>
-<button onclick="testCall('/test/fan?state=on')">On</button>
-<button onclick="testCall('/test/fan?state=off')">Off</button>
-<button onclick="testCall('/test/fan?state=auto')">Auto</button>
-<div style="color:#888;font-size:11px;margin-top:6px">
-  Auto = follow the compressor. The fan runs automatically whenever the
-  compressor contacts are closed, so this only needs On to test it with the
-  compressor stopped. <b>Off cannot switch the fan off while the compressor is
-  running</b> - the compressor wins, because a compressor with no condenser
-  airflow will overheat.
-</div>
+<section>
+  <h2>Capacitor voltage</h2>
+  <p class="dim">The compressor starts after the capacitor drains to the lower level and then charges to the upper one.</p>
+  <div class="gauge"><div id="fill"></div>
+    <div class="mark" id="mLow"><span></span></div><div class="mark" id="mHigh"><span></span></div></div>
+  <p>Now <b id="capNow" class="num"></b> <span id="capDoing" class="dim"></span></p>
+  <form id="capForm">
+    <div class="field"><label for="high">Start compressor at</label><input id="high" type="number" inputmode="decimal" step="0.01" min="0" max="3.3" required><span class="unit">V</span></div>
+    <div class="field"><label for="low">Counts as drained at</label><input id="low" type="number" inputmode="decimal" step="0.01" min="0" max="3.3" required><span class="unit">V</span></div>
+    <div class="save"><button class="main">Save voltages</button><span class="msg" role="status"></span></div>
+  </form>
+</section>
 
-<h3>Buzzer test</h3>
-<div>
-  Tone
-  <input type="number" id="bhz" step="10" min="100" max="8000"> Hz
-  <button onclick="saveBuzzer()">Set</button>
-  <span id="bmsg"></span>
-</div>
-<div style="margin-top:6px">
-  <button onclick="testCall('/test/buzzer?state=on')">On</button>
-  <button onclick="testCall('/test/buzzer?state=off')">Off</button>
-  <button onclick="testCall('/test/buzzer?state=auto')">Auto</button>
-</div>
-<div style="color:#888;font-size:11px;margin-top:6px">
-  Driven as a pulsed square wave, never held at DC. The frequency is saved to
-  flash and applies immediately, even while the tone is running.
-</div>
+<details>
+  <summary>Setup and diagnostics</summary>
+  <h2>Pump current cutoff</h2>
+  <p class="dim">Stops the pump if the 12 V current reading goes above this. The reading is not calibrated, so set it a little above the highest normal reading. 0 turns the cutoff off until the next restart.</p>
+  <dl class="num"><dt>Reading now</dt><dd id="rail"></dd><dt>Highest seen</dt><dd id="peak"></dd><dt>Times the pump was cut</dt><dd id="trips"></dd></dl>
+  <form id="pumpForm">
+    <div class="field"><label for="volts">Cut pump above</label><input id="volts" type="number" inputmode="decimal" step="0.01" min="0" max="3.3" required><span class="unit">V</span></div>
+    <div class="save"><button class="main">Save cutoff</button><button type="button" id="peakReset">Reset readings</button><span class="msg" role="status"></span></div>
+  </form>
+  <h2>Beep pitch</h2>
+  <form id="buzzForm">
+    <div class="field"><label for="hz">Pitch</label><input id="hz" type="number" inputmode="numeric" step="1" min="100" max="8000" required><span class="unit">Hz</span></div>
+    <div class="save"><button class="main">Save pitch</button><span class="msg" role="status"></span></div>
+  </form>
+  <h2>Controller</h2>
+  <dl class="num"><dt>Timer contact</dt><dd id="timer"></dd><dt>Last fault</dt><dd id="lastFault"></dd><dt>Running for</dt><dd id="uptime"></dd><dt>Last restart</dt><dd id="reset"></dd></dl>
+  <p style="margin-top:14px"><a href="/wifi">Change WiFi network</a></p>
+</details>
 
-<h3>Compressor demand test (still safety-gated by the capacitor interlock)</h3>
-<button onclick="testCall('/test/compressor?state=on')">Request On</button>
-<button onclick="testCall('/test/compressor?state=off')">Request Off</button>
-<button onclick="testCall('/test/compressor?state=auto')">Auto (switch-controlled)</button>
-
+</main>
 <script>
-function testCall(url) {
-  fetch(url).then(refresh);
+var MODES = ['Off', 'Pump', 'Chiller', 'Pump and chiller'];
+// test name, label, what the status field is called
+var OUTPUTS = [
+  ['pump', 'Pump', 'pump'], ['compressor', 'Compressor', 'compressor'], ['fan', 'Fan', 'fan'],
+  ['charge', 'Capacitor charging', 'charge'], ['lights', 'Lights', 'lights'], ['buzzer', 'Buzzer', 'buzzer'],
+  ['5v', '5 V output', null]
+];
+var $ = function (id) { return document.getElementById(id); };
+var S = null, misses = 0, timer = 0, edited = {};
+
+function text(el, t) { if (el.textContent !== t) el.textContent = t; }
+function cls(el, c) { if (el.className !== c) el.className = c; }
+function secs(ms) { return Math.ceil(ms / 1000) + ' s'; }
+function span(ms) {
+  var s = Math.floor(ms / 1000), m = Math.floor(s / 60), h = Math.floor(m / 60);
+  return h ? h + ' h ' + m % 60 + ' min' : m ? m + ' min ' + s % 60 + ' s' : s + ' s';
 }
+function volts(v) { return v.toFixed(2) + ' V'; }
 
-function row(label, value, pin) {
-  return '<tr><td>' + label + (pin ? ' <span class="gpio">' + pin + '</span>' : '') + '</td><td>' + value + '</td></tr>';
-}
-
-function boolCell(v) {
-  return v ? '<span class="ok">ON</span>' : '<span>off</span>';
-}
-
-function fmtMs(ms) {
-  if (!ms || ms < 0) return '0.0s';
-  var s = ms / 1000;
-  if (s < 60) return s.toFixed(1) + 's';
-  var m = Math.floor(s / 60);
-  s = s - (m * 60);
-  if (m < 60) return m + 'm ' + s.toFixed(0) + 's';
-  var h = Math.floor(m / 60);
-  return h + 'h ' + (m - (h * 60)) + 'm';
-}
-
-// OFF=grey, pump only=red, chiller only=blue, both=magenta.
-var MODE_COLOR = {
-  'OFF':           '#666666',
-  'PUMP_ONLY':     '#c0392b',
-  'CHILLER_ONLY':  '#1f6fd0',
-  'BOTH':          '#a335b0'
-};
-
-function modeSpan(mode) {
-  return '<span style="color:' + (MODE_COLOR[mode] || '#000') + ';font-weight:bold">' + mode + '</span>';
-}
-
-// Switch dial: position 1 is up, 2 right, 3 down, 4 left. The needle angle is
-// measured from straight up, so 0/90/180/270 degrees respectively.
-var DIAL_ANGLE = { 1: 0, 2: 90, 3: 180, 4: 270 };
-
-// Arrow marker parked just inside the dial edge at each position, pointing
-// outward at the number. One element is moved rather than four being toggled.
-var DIAL_ARROW = {
-  1: '70,36 62,50 78,50',
-  2: '104,70 90,62 90,78',
-  3: '70,104 62,90 78,90',
-  4: '36,70 50,62 50,78'
-};
-
-function activePosition(d) {
-  // Mirrors getSwitchMode(): position 1 has no input of its own, so it is
-  // selected implicitly whenever none of the wired positions 2/3/4 are active.
-  // More than one wired position active is a fault, and the firmware fails safe
-  // to OFF - report no position there rather than a definite one the firmware
-  // disagrees with, which is the last thing you want on a control indicator.
-  var wired = (d.switch2 ? 1 : 0) + (d.switch3 ? 1 : 0) + (d.switch4 ? 1 : 0);
-  if (wired === 0) return 1; // position 1 (off), selected by the absence of 2/3/4
-  if (wired > 1) return 0;   // ambiguous -> failsafe OFF
-  if (d.switch2) return 2;
-  if (d.switch3) return 3;
-  return 4;
-}
-
-function updateDial(d) {
-  var pos = activePosition(d);
-  var needle = document.getElementById('needle');
-  var arrow = document.getElementById('dialArrow');
-  var card = document.getElementById('dialCard');
-  var color = MODE_COLOR[d.mode] || '#666';
-
-  if (pos === 0) {
-    // No settled position: park the pointer up (position 1) and grey it out.
-    // Position 1 can't actually be selected while it is unwired, so don't
-    // highlight it or show an arrow - this is a fault state, not a selection.
-    needle.setAttribute('transform', 'rotate(0 70 70)');
-    needle.setAttribute('opacity', '0.25');
-    arrow.setAttribute('opacity', '0');
-    card.className = 'card dialcard off';
-  } else {
-    needle.setAttribute('transform', 'rotate(' + DIAL_ANGLE[pos] + ' 70 70)');
-    needle.setAttribute('opacity', '1');
-    arrow.setAttribute('points', DIAL_ARROW[pos]);
-    arrow.setAttribute('fill', color);
-    arrow.setAttribute('opacity', '1');
-    card.className = 'card';
-  }
-
-  for (var i = 1; i <= 4; i++) {
-    document.getElementById('pos' + i).setAttribute(
-      'class', 'posLabel' + (i === pos ? ' active' : ''));
-  }
-
-  document.getElementById('dialPos').textContent =
-    pos === 0 ? 'none / failsafe OFF' : pos;
-  document.getElementById('dialMode').innerHTML = modeSpan(d.mode);
-
-  // While a mode change is being held the switch and the mode in effect
-  // legitimately disagree, so say so with a countdown rather than let the dial
-  // look like the switch was ignored.
-  var pend = document.getElementById('dialPending');
-  if (d.modeChangeRemainingMs > 0) {
-    pend.innerHTML = 'switch is on ' + modeSpan(d.selectedMode) +
-      ' &middot; takes effect in ' + fmtMs(d.modeChangeRemainingMs);
-  } else {
-    pend.textContent = '';
-  }
-}
-
-// Only push form values from the device when the user isn't mid-edit, so a
-// 1s poll can't clobber what they're typing.
-var editing = {};
-function setInput(id, value, key) {
-  if (editing[key]) return;
-  document.getElementById(id).value = value;
-}
-
-function saveThresholds() {
-  var vd = document.getElementById('vdis').value;
-  var vc = document.getElementById('vchg').value;
-  editing.v = true;
-  fetch('/set/thresholds?vdischarged=' + encodeURIComponent(vd) + '&vcharged=' + encodeURIComponent(vc))
-    .then(function (r) { return r.text().then(function (t) { return { ok: r.ok, msg: t }; }); })
-    .then(function (res) {
-      document.getElementById('setMsg').innerHTML =
-        res.ok ? '<span class="ok">saved</span>' : '<span class="bad">' + res.msg + '</span>';
-      if (res.ok) { editing.v = false; refresh(); }
-    })
-    .catch(function () {
-      document.getElementById('setMsg').innerHTML = '<span class="bad">request failed</span>';
-    });
-}
-
-function saveCurrentLimit() {
-  var v = document.getElementById('vcur').value;
-  editing.c = true;
-  fetch('/set/current?volts=' + encodeURIComponent(v))
-    .then(function (r) { return r.text().then(function (t) { return { ok: r.ok, msg: t }; }); })
-    .then(function (res) {
-      document.getElementById('cmsg').innerHTML =
-        res.ok ? '<span class="ok">saved</span>' : '<span class="bad">' + res.msg + '</span>';
-      if (res.ok) { editing.c = false; refresh(); }
-    })
-    .catch(function () {
-      document.getElementById('cmsg').innerHTML = '<span class="bad">request failed</span>';
-    });
-}
-
-function saveFanFloor() {
-  var v = document.getElementById('vfan').value;
-  editing.f = true;
-  fetch('/set/fanfloor?volts=' + encodeURIComponent(v))
-    .then(function (r) { return r.text().then(function (t) { return { ok: r.ok, msg: t }; }); })
-    .then(function (res) {
-      document.getElementById('cmsg').innerHTML =
-        res.ok ? '<span class="ok">saved</span>' : '<span class="bad">' + res.msg + '</span>';
-      if (res.ok) { editing.f = false; refresh(); }
-    })
-    .catch(function () {
-      document.getElementById('cmsg').innerHTML = '<span class="bad">request failed</span>';
-    });
-}
-
-// One-click version of setting both thresholds to 0, which is the state you want
-// while measuring the sense line. Post sequentially so a failure on the first
-// cannot leave the two halves disagreeing silently.
-function disableCurrentChecks() {
-  editing.c = true; editing.f = true;
-  fetch('/set/current?volts=0')
-    .then(function (r) { return r.ok ? r.text() : Promise.reject('ceiling rejected'); })
-    .then(function () { return fetch('/set/fanfloor?volts=0'); })
-    .then(function (r) {
-      document.getElementById('cmsg').innerHTML =
-        r.ok ? '<span class="ok">both checks disabled</span>'
-             : '<span class="bad">ceiling disabled, floor failed</span>';
-      editing.c = false; editing.f = false;
-      refresh();
-    })
-    .catch(function (e) {
-      document.getElementById('cmsg').innerHTML =
-        '<span class="bad">failed: ' + e + '</span>';
-      editing.c = false; editing.f = false;
-      refresh();
-    });
-}
-
-function resetCapture() {
-  fetch('/cal/reset')
-    .then(function (r) {
-      document.getElementById('cmsg').innerHTML =
-        r.ok ? '<span class="ok">capture reset</span>' : '<span class="bad">failed</span>';
-      refresh();
-    })
-    .catch(function () {
-      document.getElementById('cmsg').innerHTML = '<span class="bad">request failed</span>';
-    });
-}
-
-function saveBuzzer() {
-  var hz = document.getElementById('bhz').value;
-  editing.hz = true;
-  fetch('/set/buzzer?hz=' + encodeURIComponent(hz))
-    .then(function (r) { return r.text().then(function (t) { return { ok: r.ok, msg: t }; }); })
-    .then(function (res) {
-      document.getElementById('bmsg').innerHTML =
-        res.ok ? '<span class="ok">saved</span>' : '<span class="bad">' + res.msg + '</span>';
-      if (res.ok) { editing.hz = false; refresh(); }
-    })
-    .catch(function () {
-      document.getElementById('bmsg').innerHTML = '<span class="bad">request failed</span>';
-    });
-}
-
-['vdis', 'vchg', 'vcur', 'vfan'].forEach(function (id) {
-  var key = { vdis: 'v', vchg: 'v', vcur: 'c', vfan: 'f' }[id];
-  document.getElementById(id).addEventListener('focus', function () { editing[key] = true; });
-  document.getElementById(id).addEventListener('blur', function () { editing[key] = false; });
+// ---- build the output rows once, then only update them ----
+OUTPUTS.forEach(function (o) {
+  var row = document.createElement('div');
+  row.className = 'row';
+  row.innerHTML = '<i class="lamp"></i><span><span></span><small class="num"></small></span><button type="button">Test</button>';
+  row.children[1].firstChild.textContent = o[1];
+  row.lastChild.onclick = function () {
+    post('/api/test', { name: S && S.test === o[0] ? '' : o[0] }).then(function (e) { if (e) alertRow(row, e); });
+  };
+  $('outputs').appendChild(row);
+  o.row = row;
 });
-document.getElementById('bhz').addEventListener('focus', function () { editing.hz = true; });
-document.getElementById('bhz').addEventListener('blur', function () { editing.hz = false; });
+function alertRow(row, message) { row.warnUntil = Date.now() + 4000; row.warn = message; render(); }
 
-function refresh() {
-  fetch('/status').then(r => r.json()).then(d => {
-    let html = '';
-    let p = d.pins || {};
-    updateDial(d);
-    setInput('vdis', d.capDischargedVolts, 'v');
-    setInput('vchg', d.capChargedVolts, 'v');
-    setInput('vcur', d.pumpStallLimitVolts, 'c');
-    setInput('vfan', d.fanRunMinVolts, 'f');
-    setInput('bhz', d.buzzerHz, 'hz');
-
-    // ---- calibration panel ----
-    // Raw counts beside every input, so the numbers written down during a
-    // calibration session are the ones the firmware actually compares, not
-    // volts that have been through a placeholder divider.
-    document.getElementById('acdis').textContent =
-      'now ' + d.capAdc + '  dis<=' + d.capDischargedMax + '  chg>=' + d.capChargedMin;
-    document.getElementById('acchg').textContent =
-      'now ' + d.capAdc + '  dis<=' + d.capDischargedMax + '  chg>=' + d.capChargedMin;
-    document.getElementById('acccur').textContent = d.pumpStallDisabled
-      ? 'adc ' + d.pumpStallLimit + ' - DISABLED'
-      : 'adc ' + d.pumpStallLimit;
-    document.getElementById('accfan').textContent = d.fanFloorDisabled
-      ? 'adc ' + d.fanRunMin + ' - DISABLED'
-      : 'adc ' + d.fanRunMin;
-
-    let live = row('12V sense now', d.currentVolts + ' V <span class="gpio">adc ' +
-                   d.currentAdc + '</span>');
-    live += row('Cap sense now', d.capVolts + ' V <span class="gpio">adc ' +
-                d.capAdc + '</span>');
-    if (d.pumpStalled) {
-      live += row('Pump', '<span class="bad">STALLED</span> &middot; retry in ' +
-                  fmtMs(d.pumpStallRetryRemainingMs), '');
-    }
-    document.getElementById('calLive').innerHTML = live;
-
-    document.getElementById('calPeak').innerHTML =
-      row('Low seen', '<span class="gpio">adc ' + d.currentAdcMin + '</span>') +
-      row('High seen', '<span class="gpio">adc ' + d.currentAdcMax + '</span>') +
-      row('Spread', '<span class="gpio">' +
-        (d.currentAdcMax - d.currentAdcMin) + ' counts</span>');
-
-    // Loud, and in the same place as the inputs, because 0 means "this
-    // protection is off right now" and that is not something to discover later.
-    let warn = '';
-    if (d.pumpStallDisabled) {
-      warn += '<div class="card" style="border:2px solid #b00">' +
-        '<span class="bad">PUMP STALL CUT IS DISABLED</span> ' +
-        '<span style="font-size:11px">- the pump can be jammed and will not be ' +
-        'cut. Rebooting re-arms it automatically.</span></div>';
-    }
-    if (d.fanFloorDisabled) {
-      warn += '<div class="card" style="border:1px solid #a80">' +
-        '<span class="bad">FAN RUNNING CHECK IS DISABLED</span> ' +
-        '<span style="font-size:11px">- a seized fan will not be reported. ' +
-        'This one stays disabled until a floor is measured.</span></div>';
-    }
-    document.getElementById('calWarn').innerHTML = warn;
-    html += row('Mode', modeSpan(d.mode));
-    // System enable is the master gate, so it sits directly under the mode: it
-    // is the single answer to "is anything allowed to run right now".
-    if (d.systemEnable) {
-      html += row('System enable', '<span class="ok">ENABLED</span> ' +
-                  '<span class="gpio">mechanical timer running, contact closed</span>',
-                  p.systemEnable);
-    } else if (d.systemEnableHold) {
-      html += row('System enable', '<span class="bad">TIMER STOPPED</span> &middot; restart window ' +
-                  fmtMs(d.systemEnableHoldRemainingMs) + ' left &middot; ' +
-                  '<span class="gpio">move the mode switch to re-arm</span>',
-                  p.systemEnable);
-    } else {
-      html += row('System enable', '<span class="bad">DISABLED</span> ' +
-                  '<span class="gpio">nothing can start in any mode until the ' +
-                  'mechanical timer closes its contact</span>', p.systemEnable);
-    }
-    if (d.modeChangeRemainingMs > 0) {
-      html += row('Pending mode', modeSpan(d.selectedMode) + ' in ' +
-                  fmtMs(d.modeChangeRemainingMs));
-    }
-    html += row('State', d.state);
-    html += row('Cap sequence', d.capSeq + ' (armed: ' + (d.capArmed ? 'yes' : 'no') + ')');
-    html += row('Capacitor', d.capVolts + ' V <span class="gpio">adc ' + d.capAdc + '</span> &middot; arms &le;' +
-                d.capDischargedVolts + ' V, closes &ge;' + d.capChargedVolts + ' V', p.capSense);
-    html += row('Cap charge out', boolCell(d.capCharge), p.capCharge);
-    html += row('Cap discharging', d.capDischarging
-                ? '<span class="ok">' + fmtMs(d.capDischargeMs) + ' and counting</span>'
-                : 'no &middot; last took ' + fmtMs(d.capLastDischargeMs));
-    html += row('12V rail current', d.currentVolts + ' V <span class="gpio">adc ' + d.currentAdc + '</span>' +
-                ' &middot; pump stall ceiling ' + d.pumpStallLimitVolts + ' V' +
-                ' <span class="gpio">adc ' + d.pumpStallLimit + '</span>' +
-                ' &middot; fan floor ' +
-                (d.fanRunMin > 0 ? d.fanRunMinVolts + ' V <span class="gpio">adc ' + d.fanRunMin + '</span>'
-                                 : '<span class="gpio">not measured</span>') +
-                ' <span class="gpio">uncalibrated</span>', p.currentSense);
-    if (d.pumpStalled) {
-      html += row('Pump', '<span class="bad">STALLED</span> &middot; cut now, retrying in ' +
-                  fmtMs(d.pumpStallRetryRemainingMs) +
-                  ' <span class="gpio">chiller unaffected</span>', p.currentSense);
-    }
-    // One row for the fan, stating WHY it is on, so "off" is visibly wrong the
-    // moment the compressor is running rather than looking like a normal state.
-    let fanText = boolCell(d.fan);
-    if (d.compressor) {
-      fanText += ' <span class="gpio">following compressor contacts</span>';
-    } else if (d.testFanActive) {
-      fanText += ' <span class="gpio">manual test</span>';
-    } else {
-      fanText += ' <span class="gpio">auto, compressor stopped</span>';
-    }
-    if (d.fanStalled) {
-      fanText += ' <span class="bad">NOT DRAWING</span>' +
-                 ' <span class="gpio">seized fan or sensor fault, report only</span>';
-    }
-    html += row('Condenser fan', fanText, p.fan);
-    html += row('Fault', d.fault
-      ? '<span class="bad">LATCHED</span> &middot; ' +
-        (d.faultReason || 'unknown') +
-        ' <span class="gpio">turn the switch to off and leave it ' +
-        Math.round(d.faultResetHoldMs / 1000) + 's to clear</span>'
-      : '<span>none</span>');
-    html += row('Buzzer', boolCell(d.buzzerToneActive) + ' &middot; pulsed at ' + d.buzzerHz + ' Hz' +
-                (d.testBuzzerActive ? ' (manual)' : ''), p.buzzer);
-    html += row('12V enable (pump)', boolCell(d.enable12v) + (d.enable12vHold ? ' (hold-off delay active)' : ''), p.enable12v);
-    html += row('Compressor', boolCell(d.compressor) + (d.testCompressorActive ? ' (manual demand)' : ''), p.compressor);
-    html += row('Compressor run time', d.compressor ? '<span class="ok">' + fmtMs(d.compressorRunMs) + '</span>' : '0.0s');
-    html += row('Compressor stop pending', d.compressorStopPending
-                ? '<span>holding ' + fmtMs(d.compressorOffDelayRemaining) + ' left (off-delay)</span>'
-                : 'no');
-    html += row('Switch 1 (Off)', d.switch1 ? boolCell(true) : 'not wired', p.switch1);
-    html += row('Switch 2 (Pump only)', boolCell(d.switch2), p.switch2);
-    html += row('Switch 3 (Chiller only)', boolCell(d.switch3), p.switch3);
-    html += row('Switch 4 (Both)', boolCell(d.switch4), p.switch4);
-    document.getElementById('statusTable').innerHTML = html;
-  }).catch(() => {});
+function post(url, data) {
+  return fetch(url, { method: 'POST', body: new URLSearchParams(data || {}) })
+    .then(function (r) { return r.text().then(function (t) { return r.ok ? '' : t; }); })
+    .catch(function () { return 'No answer from the chiller'; })
+    .then(function (e) { poll(); return e; });
 }
 
-refresh();
-setInterval(refresh, 1000);
+// ---- headline: what is happening, in one sentence ----
+function headline(s) {
+  if (s.selected !== s.mode) {
+    return [MODES[s.selected] + ' selected', (s.selected ? 'Turning on in ' : 'Turning off in ') + secs(s.modeMs)];
+  }
+  if (s.test) return ['Testing', outputName(s.test) + ', stops in ' + secs(s.testMs)];
+  if (s.mode === 0) {
+    if (s.stopping) return ['Turning off', 'Compressor stops in ' + secs(s.stopMs)];
+    return ['Off', s.switchFault ? '' : 'Turn the switch to start.'];
+  }
+  if (!s.timer && !s.graceMs) return [MODES[s.mode], 'Waiting for the timer. Wind it to start.'];
+  var parts = [];
+  if (s.mode & 1) parts.push(s.pump ? 'Pump on' : s.pumpTripped ? 'Pump stopped' : 'Pump off');
+  if (s.mode & 2) parts.push(compressorText(s));
+  return [MODES[s.mode], parts.join('. ')];
+}
+function outputName(id) {
+  for (var i = 0; i < OUTPUTS.length; i++) if (OUTPUTS[i][0] === id) return OUTPUTS[i][1];
+  return id;
+}
+function compressorText(s) {
+  if (s.fault) return 'Compressor stopped by a fault';
+  if (s.stopping) return 'Compressor stops in ' + secs(s.stopMs);
+  if (s.compressor) return 'Compressor on for ' + span(s.runMs);
+  if (s.phase === 1) return 'Compressor starting, capacitor charging';
+  if (s.draining) return 'Compressor waiting for the capacitor to drain';
+  return 'Compressor off';
+}
+
+function notes(s) {
+  var n = [];
+  if (s.fault) n.push({ err: 1, title: 'Compressor fault', body: s.faultText + '. Turn the switch to Off, or clear it here.',
+    button: s.faultClearing ? 'Clearing' : 'Clear fault', off: s.faultClearing, click: function () { post('/api/clearfault'); } });
+  if (s.switchFault) n.push({ err: 1, title: 'Switch wiring problem', body: 'Two positions read as on at the same time, so everything is held off.' });
+  if (s.pumpTripped) n.push({ err: 1, title: 'Pump stopped: current too high',
+    body: 'Read ' + volts(s.pumpTripV) + ', the cutoff is ' + volts(s.pumpLimitV) + '. Trying again in ' + secs(s.pumpRetryMs) + '.' });
+  if (s.slowDrain) n.push({ title: 'Capacitor is slow to drain',
+    body: 'It is at ' + volts(s.capV) + ' and must drop to ' + volts(s.capLowV) + ' before the compressor can start.' });
+  if (s.graceMs && s.mode) n.push({ title: 'Timer has run out', body: 'Everything stops in ' + span(s.graceMs) + '. Wind the timer to keep going.' });
+  if (s.pumpLimitV === 0) n.push({ title: 'Pump current cutoff is off', body: 'It comes back on at the next restart.' });
+  return n;
+}
+var notesKey = '';
+function drawNotes(list) {
+  // Rebuild only when the set of notes changes, so buttons stay clickable.
+  var key = list.map(function (n) { return n.title; }).join('|');
+  if (key !== notesKey) {
+    notesKey = key;
+    $('notes').textContent = '';
+    list.forEach(function (n) {
+      var d = document.createElement('div');
+      d.className = 'note' + (n.err ? ' err' : '');
+      d.setAttribute('role', 'alert');
+      d.innerHTML = '<b></b><span class="num"></span>' + (n.button ? '<br><button type="button"></button>' : '');
+      if (n.button) d.lastChild.onclick = n.click;
+      $('notes').appendChild(d);
+    });
+  }
+  list.forEach(function (n, i) {
+    var d = $('notes').children[i];
+    text(d.children[0], n.title);
+    text(d.children[1], n.body);
+    if (n.button) { text(d.lastChild, n.button); d.lastChild.disabled = !!n.off; }
+  });
+}
+
+function rowText(id, s) {
+  if (s.test === id) {
+    if (id === 'compressor' && !s.compressor) return compressorText(s) + ', stops in ' + secs(s.testMs);
+    return (id === '5v' ? 'Pin switched low, ' : 'Testing, ') + 'stops in ' + secs(s.testMs);
+  }
+  if (id === 'compressor') return compressorText(s).replace('Compressor ', '').replace(/^./, function (c) { return c.toUpperCase(); });
+  if (id === 'pump' && s.pumpTripped) return 'Stopped, current too high';
+  if (id === 'charge') return (s.charge ? 'On, ' : 'Off, ') + volts(s.capV);
+  if (id === '5v') return 'Pin held high';
+  if (id === 'lights') return s.mode || s.selected ? 'Flashing' : 'Off';
+  return s[id] ? 'On' : 'Off';
+}
+
+function render() {
+  var s = S;
+  if (!s) return;
+  var h = headline(s);
+  text($('state'), h[0]);
+  text($('detail'), h[1]);
+
+  var running = s.pump || s.compressor || s.phase === 1 || s.draining;
+  [].forEach.call($('modes').children, function (li, i) {
+    var c = '';
+    if (s.selected !== s.mode) c = i === s.selected ? 'wait' : '';
+    else if (i === s.mode && !s.switchFault) c = i === 0 || running ? 'on' : 'held';
+    cls(li, c);
+  });
+  drawNotes(notes(s));
+
+  // Tests all share the "switch must be off" lockout, so say that once.
+  var off = !s.selected && !s.mode && !s.switchFault;
+  text($('testHint'), !off ? 'Turn the switch to Off to test outputs one at a time.'
+    : s.timer ? 'Test one at a time. Each test stops by itself.'
+    : 'Test one at a time. Wind the timer to test the pump, compressor or charging.');
+  OUTPUTS.forEach(function (o) {
+    var row = o.row, testing = s.test === o[0], b = row.lastChild;
+    var lit = o[2] === 'lights' ? (s.mode || s.selected || testing) : o[2] ? s[o[2]] : testing;
+    var bad = (o[0] === 'pump' && s.pumpTripped) || (o[0] === 'compressor' && s.fault);
+    cls(row, 'row' + (bad ? ' bad' : lit ? ' on' : ''));
+    text(row.querySelector('small'), row.warnUntil > Date.now() ? row.warn : rowText(o[0], s));
+    text(b, testing ? 'Stop' : 'Test');
+    b.setAttribute('aria-label', (testing ? 'Stop ' : 'Test ') + o[1]);
+    b.disabled = !testing && !!s.blocked[o[0]];
+    b.title = b.disabled ? s.blocked[o[0]] : '';
+    b.style.visibility = off ? '' : 'hidden';
+  });
+
+  $('fill').style.width = Math.min(100, s.capV / 3.3 * 100) + '%';
+  $('mLow').style.left = s.capLowV / 3.3 * 100 + '%';
+  $('mHigh').style.left = s.capHighV / 3.3 * 100 + '%';
+  text($('mLow').firstChild, 'drained ' + volts(s.capLowV));
+  text($('mHigh').firstChild, 'start ' + volts(s.capHighV));
+  text($('capNow'), volts(s.capV));
+  text($('capDoing'), s.charge ? 'charging' : s.capV > s.capLowV ? 'not drained yet' : 'drained');
+  fill('low', s.capLowV.toFixed(2)); fill('high', s.capHighV.toFixed(2));
+  fill('volts', s.pumpLimitV.toFixed(2)); fill('hz', s.buzzerHz);
+
+  text($('rail'), volts(s.railV)); text($('peak'), volts(s.railPeakV)); text($('trips'), '' + s.pumpTrips);
+  text($('timer'), s.timer ? 'Closed, running' : 'Open, stopped');
+  text($('lastFault'), s.faultText ? s.faultText + ', ' + span(s.faultAgoMs) + ' ago' : 'None since restart');
+  text($('uptime'), span(s.uptimeMs)); text($('reset'), s.reset);
+}
+
+// A field keeps what was typed until it is saved.
+function fill(id, v) { if (!edited[id] && $(id).value != v) $(id).value = v; }
+['low', 'high', 'volts', 'hz'].forEach(function (id) { $(id).oninput = function () { edited[id] = true; }; });
+
+function form(id, url, fields) {
+  $(id).onsubmit = function (ev) {
+    ev.preventDefault();
+    var data = {}, msg = $(id).querySelector('.msg');
+    fields.forEach(function (f) { data[f] = $(f).value; });
+    cls(msg, 'msg'); text(msg, 'Saving');
+    post(url, data).then(function (e) {
+      if (!e) fields.forEach(function (f) { edited[f] = false; });
+      cls(msg, 'msg ' + (e ? 'err' : 'ok')); text(msg, e || 'Saved');
+      if (!e) setTimeout(function () { text(msg, ''); }, 3000);
+    });
+  };
+}
+form('capForm', '/api/capacitor', ['low', 'high']);
+form('pumpForm', '/api/pumplimit', ['volts']);
+form('buzzForm', '/api/buzzer', ['hz']);
+$('peakReset').onclick = function () { post('/api/peakreset'); };
+
+// ---- polling: one request at a time ----
+var busy = false;
+function poll() {
+  clearTimeout(timer);
+  if (busy) { timer = setTimeout(poll, 100); return; }
+  busy = true;
+  var ctl = new AbortController(), limit = setTimeout(function () { ctl.abort(); }, 3000);
+  fetch('/api/status', { signal: ctl.signal }).then(function (r) { return r.json(); }).then(function (s) {
+    S = s; misses = 0; render();
+  }).catch(function () { misses++; }).then(function () {
+    clearTimeout(limit);
+    busy = false;
+    document.body.className = misses > 2 ? 'offline' : '';
+    if (misses > 2) { text($('state'), 'No connection'); text($('detail'), 'The chiller is not answering. Trying again.'); }
+    timer = setTimeout(poll, 400);
+  });
+}
+poll();
 </script>
-</body>
-</html>
+</body></html>
 )====";
