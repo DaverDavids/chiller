@@ -83,9 +83,34 @@ Open `http://chiller.local/` or the device IP.
   light breathing paces, beep pitch, last fault, last
   restart and WiFi.
 
-If the saved network cannot be reached, the device opens an access point named
-`chiller`. Join it to set up WiFi or open the same controls. It keeps retrying
-the saved network meanwhile. First-boot credentials come from `Secrets.h`.
+The page stops asking for updates while it is hidden, and asks less often while
+nothing is changing.
+
+## WiFi
+
+- First-boot credentials come from `Secrets.h`. Ones saved from the page replace them.
+- After 3 failed tries (about 40 seconds) the device also opens an access point
+  named `chiller`. Join it to set up WiFi or open the same controls.
+- It never stops retrying the saved network: every 30 seconds while the access
+  point is up, or every 5 minutes while a phone is on it, because each try can drop
+  the phone. Saving new details tries them at once.
+- When the network is back, the access point closes once nobody is on it, or after
+  5 minutes.
+- WiFi, the web page and updates run in their own task at a lower priority than the
+  control loop. A slow or lost connection cannot hold up the lockouts. If the
+  control loop itself ever hangs for 5 seconds, the chip restarts with outputs off.
+
+## Wireless updates (OTA)
+
+Pick the `chiller` network port in the Arduino IDE and upload. There is no password;
+if the IDE insists on one, type anything. The pump and compressor stop when an
+upload starts, and carry on by the normal rules if it fails.
+
+`No response from device` means the board answered but could not connect back to the
+computer. Allow `espota.exe` through Windows Firewall, for Private and Public
+networks. Each ESP32 core version has its own copy, in
+`%LOCALAPPDATA%\Arduino15\packages\esp32\hardware\esp32\<version>\tools\`. Setup
+and diagnostics on the web page shows why the last update failed.
 
 ## Pin map
 
