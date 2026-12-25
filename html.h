@@ -15,7 +15,7 @@ button{margin-top:1.5rem;background:#17607a;color:#fff;border:0}
 <h1>Chiller WiFi</h1>
 <form action="/save" method="POST">
 <label for="s">Network name</label><input id="s" name="ssid" maxlength="32" required autocapitalize="none">
-<label for="p">Password</label><input id="p" name="pass" type="password" maxlength="63">
+<label for="p">Password</label><input id="p" name="pass" type="password" minlength="8" maxlength="63">
 <button>Save and connect</button>
 </form>
 <p><a href="/control">Open chiller controls</a></p>
@@ -27,7 +27,7 @@ const char PAGE_WIFI_SAVED[] PROGMEM = R"====(<!DOCTYPE html>
 <title>Chiller WiFi</title><style>:root{color-scheme:light dark}body{font:17px/1.45 system-ui,sans-serif;max-width:24rem;margin:0 auto;padding:1.5rem}</style></head>
 <body><h1>Saved</h1>
 <p>The chiller is connecting now. Join that same network, then open <a href="http://chiller.local/">chiller.local</a>.</p>
-<p>If it cannot connect, the "chiller" network stays available so you can try again.</p>
+<p>If it cannot connect, the "chiller" network comes back so you can try again.</p>
 </body></html>
 )====";
 
@@ -169,7 +169,7 @@ a{color:var(--act)}
     <div class="save"><button class="main">Save pitch</button><span class="msg" role="status"></span></div>
   </form>
   <h2>Controller</h2>
-  <dl class="num"><dt>Timer contact</dt><dd id="timer"></dd><dt>Last fault</dt><dd id="lastFault"></dd><dt>Running for</dt><dd id="uptime"></dd><dt>Last restart</dt><dd id="reset"></dd></dl>
+  <dl class="num"><dt>Timer contact</dt><dd id="timer"></dd><dt>Last fault</dt><dd id="lastFault"></dd><dt>Running for</dt><dd id="uptime"></dd><dt>Last restart</dt><dd id="reset"></dd><dt>WiFi signal</dt><dd id="signal"></dd><dt>WiFi drops</dt><dd id="drops"></dd><dt>Last failed update</dt><dd id="ota"></dd></dl>
   <p style="margin-top:14px"><a href="/wifi">Change WiFi network</a></p>
 </details>
 
@@ -208,8 +208,15 @@ OUTPUTS.forEach(function (o) {
 });
 function alertRow(row, message) { row.warnUntil = Date.now() + 4000; row.warn = message; render(); }
 
+// fetch, but gives up after a while
+function ask(url, ms, options) {
+  var ctl = new AbortController();
+  setTimeout(function () { ctl.abort(); }, ms);
+  options.signal = ctl.signal;
+  return fetch(url, options);
+}
 function post(url, data) {
-  return fetch(url, { method: 'POST', body: new URLSearchParams(data || {}) })
+  return ask(url, 8000, { method: 'POST', body: new URLSearchParams(data || {}) })
     .then(function (r) { return r.text().then(function (t) { return r.ok ? '' : t; }); })
     .catch(function () { return 'No answer from the chiller'; })
     .then(function (e) { poll(); return e; });
@@ -217,6 +224,7 @@ function post(url, data) {
 
 // ---- headline: what is happening, in one sentence ----
 function headline(s) {
+  if (s.updating) return ['Updating', s.compressor ? 'Stopping the compressor first' : 'Everything is off until the update is done.'];
   if (s.selected !== s.mode) {
     return [MODES[s.selected] + ' selected', (s.selected ? 'Turning on in ' : 'Turning off in ') + secs(s.modeMs)];
   }
@@ -366,6 +374,9 @@ function render() {
   text($('timer'), s.timer ? 'Closed, running' : 'Open, stopped');
   text($('lastFault'), s.faultText ? s.faultText + ', ' + span(s.faultAgoMs) + ' ago' : 'None since restart');
   text($('uptime'), span(s.uptimeMs)); text($('reset'), s.reset);
+  text($('signal'), s.rssi ? (s.rssi >= -67 ? 'Good, ' : s.rssi >= -75 ? 'Weak, ' : 'Very weak, ') + s.rssi + ' dBm' : 'Not on a network');
+  text($('ota'), s.otaResult || 'None since restart');
+  text($('drops'), s.wifiDrops ? s.wifiDrops + ' since restart' : 'None since restart');
 }
 
 // A field keeps what was typed until it is saved.
@@ -394,23 +405,30 @@ $('drainBtn').onclick = function () {
 };
 $('peakReset').onclick = function () { post('/api/peakreset'); };
 
-// ---- polling: one request at a time ----
-var busy = false;
+// ---- polling: one request at a time, none while the page is hidden ----
+// Quick while something is counting or changing, slower when it is steady.
+function pollDelay(s) {
+  if (misses > 2) return 2000;
+  return !s || s.selected !== s.mode || s.test || s.stopping || s.draining || s.drainMs || s.phase === 1 ||
+    s.graceMs || s.pumpTripped || s.faultClearing ? 400 : 1000;
+}
+var busy = false, again = false;
 function poll() {
   clearTimeout(timer);
-  if (busy) { timer = setTimeout(poll, 100); return; }
+  if (busy) { again = true; return; }
+  if (document.hidden) return;
   busy = true;
-  var ctl = new AbortController(), limit = setTimeout(function () { ctl.abort(); }, 3000);
-  fetch('/api/status', { signal: ctl.signal }).then(function (r) { return r.json(); }).then(function (s) {
+  ask('/api/status', 4000, {}).then(function (r) { return r.json(); }).then(function (s) {
     S = s; misses = 0; render();
   }).catch(function () { misses++; }).then(function () {
-    clearTimeout(limit);
     busy = false;
     document.body.className = misses > 2 ? 'offline' : '';
     if (misses > 2) { text($('state'), 'No connection'); text($('detail'), 'The chiller is not answering. Trying again.'); }
-    timer = setTimeout(poll, 400);
+    timer = setTimeout(poll, again ? 0 : pollDelay(S));
+    again = false;
   });
 }
+document.addEventListener('visibilitychange', poll);
 poll();
 </script>
 </body></html>

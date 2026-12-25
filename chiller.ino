@@ -12,7 +12,12 @@
   When the switch moves, the lights go to full and the buzzer clicks straight
   away. The outputs follow MODE_DELAY_MS later, with a longer beep.
 
-  loop() reads top to bottom: inputs -> mode -> lockouts -> outputs -> network.
+  loop() reads top to bottom: inputs -> mode -> lockouts -> outputs. WiFi, the
+  web page and updates run in networkTask(), at a lower priority, so nothing on
+  the network can hold up the lockouts. The two share the state below: anything
+  in the network code that touches it must hold a StateLock, and must let go of
+  it before sending a reply.
+
   Each output pin is written in exactly one place. The capacitor charge and
   compressor pins are written ONLY in updateCompressor(); do not add another
   digitalWrite() on either of them.
@@ -26,6 +31,7 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Preferences.h>
+#include <esp_rom_crc.h>
 #include <Secrets.h>   // must define MYSSIDIOT and MYPSKIOT
 #include "html.h"
 
@@ -52,6 +58,7 @@ const int PIN_SWITCH_2   = 20;  // pump only, active low
 const int PIN_LED        = 21;  // red status LEDs, PWM, HIGH = lit
 
 // =============================== TIMING ==================================
+const unsigned long LOOP_MS              = 5;      // pause between passes of loop()
 const unsigned long DEBOUNCE_MS          = 100;    // switch and timer contact
 const unsigned long MODE_DELAY_MS        = 2000;   // switch moved -> outputs follow
 const unsigned long TIMER_GRACE_MS       = 120000; // keep a live run going after the timer ends
@@ -135,9 +142,20 @@ struct Debounced {
   unsigned long since = 0;
 };
 
-enum WifiPhase : uint8_t { WIFI_WAITING, WIFI_CONNECTING, WIFI_UP };
+enum WifiPhase : uint8_t {
+  WIFI_WAITING,     // radio quiet until the next attempt
+  WIFI_CONNECTING,
+  WIFI_UP
+};
 
 // ================================ STATE ==================================
+// Shared by loop() and networkTask(), see the note at the top.
+SemaphoreHandle_t stateMutex;
+struct StateLock {
+  StateLock()  { xSemaphoreTake(stateMutex, portMAX_DELAY); }
+  ~StateLock() { xSemaphoreGive(stateMutex); }
+};
+
 // Settings, saved in flash
 int capLow    = DEFAULT_CAP_LOW;     // at or below: discharged, a start may begin
 int capHigh   = DEFAULT_CAP_HIGH;    // at or above: charged, the contacts may close
@@ -145,7 +163,6 @@ int pumpLimit = DEFAULT_PUMP_LIMIT;  // rail reading that cuts the pump, 0 = off
 int buzzerHz  = 2000;
 int idleBreathMs = DEFAULT_IDLE_BREATH_MS;
 int runBreathMs  = DEFAULT_RUN_BREATH_MS;
-String wifiSsid, wifiPass;
 
 // Inputs
 Debounced switchInput, timerInput;
@@ -164,6 +181,7 @@ Mode currentMode = MODE_OFF;         // what is in effect
 unsigned long selectedAt = 0;
 bool wantPump = false;
 bool wantCompressor = false;
+bool updating = false;               // new firmware is arriving, everything winds down
 
 // Outputs
 bool pumpOn = false;
@@ -209,19 +227,26 @@ unsigned long beepStart = 0;
 unsigned long beepMs = 0;
 uint8_t beepCount = 0;
 
-// Network
+// Network: used only by networkTask(), so not covered by StateLock
 Preferences prefs;
 WebServer server(80);
 DNSServer dnsServer;
+String wifiSsid, wifiPass;
 WifiPhase wifiPhase = WIFI_WAITING;
+unsigned long wifiPhaseAt = 0;
+unsigned int wifiFailedTries = 0;    // in a row
+unsigned int wifiDrops = 0;
 bool apMode = false;
 bool otaReady = false;
+const char *otaResult = "";          // why the last wireless update failed
 bool wifiReconnectRequested = false;
-unsigned long wifiAttemptAt = 0;
 
 // ================================ SETUP ==================================
 void setup() {
   Serial.begin(115200);
+#if ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(0);            // drop debug text rather than wait for a computer
+#endif
 
   // Levels are written before the pins become outputs, so nothing glitches on.
   const int offAtBoot[] = { PIN_CAP_CHARGE, PIN_COMPRESSOR, PIN_PUMP, PIN_FAN, PIN_BUZZER, PIN_LED };
@@ -245,32 +270,34 @@ void setup() {
   ledcWrite(PIN_LED, 0);
 
   loadSettings();
-  startWifi();
-  registerRoutes();
+
+  stateMutex = xSemaphoreCreateMutex();
+  vTaskPrioritySet(NULL, 2);           // loop() goes ahead of networkTask()
+  if (xTaskCreate(networkTask, "network", 8192, NULL, 1, NULL) != pdPASS) DBG("[WIFI] task failed to start\n");
+  enableLoopWDT();                     // restart, with outputs off, if loop() ever hangs
 }
 
 // ================================= LOOP ==================================
 // Nothing in here may wait: this loop is what enforces the lockouts.
 void loop() {
-  readInputs();
-  updateTimerGrace();
-  updateMode();
-  updateTest();
-  updateDemand();
+  {
+    StateLock lock;
+    readInputs();
+    updateTimerGrace();
+    updateMode();
+    updateTest();
+    updateDemand();
 
-  updateFaultReset();
-  updateCompressor();
-  updateFan();
-  updatePump();
-  digitalWrite(PIN_5V, activeTest == TEST_5V ? LOW : HIGH);
+    updateFaultReset();
+    updateCompressor();
+    updateFan();
+    updatePump();
+    digitalWrite(PIN_5V, activeTest == TEST_5V ? LOW : HIGH);
 
-  updateBuzzer();
-  updateLights();
-
-  serviceWifi();
-  if (apMode) dnsServer.processNextRequest();
-  else if (wifiPhase == WIFI_UP) ArduinoOTA.handle();
-  server.handleClient();
+    updateBuzzer();
+    updateLights();
+  }
+  delay(LOOP_MS);
 }
 
 // ================================ INPUTS =================================
@@ -357,8 +384,8 @@ void updateDemand() {
   bool pump = currentMode == MODE_PUMP || currentMode == MODE_BOTH || activeTest == TEST_PUMP;
   bool compressor = currentMode == MODE_CHILLER || currentMode == MODE_BOTH || activeTest == TEST_COMPRESSOR;
 
-  wantPump       = pump       && (timerOn || (graceActive && pumpOn));
-  wantCompressor = compressor && (timerOn || (graceActive && compressorOn));
+  wantPump       = pump       && !updating && (timerOn || (graceActive && pumpOn));
+  wantCompressor = compressor && !updating && (timerOn || (graceActive && compressorOn));
 
   // Beep when a mode takes effect, or when the timer lets a waiting mode start.
   static Mode lastMode = MODE_OFF;
@@ -647,34 +674,75 @@ void loadSettings() {
   }
 }
 
-void saveInt(const char *key, int value) {
+bool saveInt(const char *key, int value) {
   prefs.begin("chiller", false);
-  prefs.putInt(key, value);
+  bool ok = prefs.putInt(key, value) > 0;
   prefs.end();
+  return ok;
 }
 
 // =============================== WEB SERVER ==============================
+// All handlers run in networkTask(). They take a StateLock to read or change
+// the state and release it before replying, because a reply can take seconds
+// when the other end has gone away.
 void registerRoutes() {
-  server.on("/", HTTP_GET, []() { server.send(200, "text/html", apMode ? PAGE_WIFI : PAGE_MAIN); });
-  server.on("/control", HTTP_GET, []() { server.send(200, "text/html", PAGE_MAIN); });
-  server.on("/wifi", HTTP_GET, []() { server.send(200, "text/html", PAGE_WIFI); });
+  server.on("/", HTTP_GET, []() { viaAccessPoint() ? sendWifiPage() : sendMainPage(); });
+  server.on("/control", HTTP_GET, sendMainPage);
+  server.on("/wifi", HTTP_GET, sendWifiPage);
   server.on("/save", HTTP_POST, handleSaveWifi);
   server.on("/api/status", HTTP_GET, handleStatus);
   server.on("/api/test", HTTP_POST, handleTest);
-  server.on("/api/clearfault", HTTP_POST, []() { faultClearRequested = fault; sendOk(); });
+  server.on("/api/clearfault", HTTP_POST, handleClearFault);
   server.on("/api/capacitor", HTTP_POST, handleSetCapacitor);
   server.on("/api/pumplimit", HTTP_POST, handleSetPumpLimit);
-  server.on("/api/peakreset", HTTP_POST, []() { railPeak = 0; pumpTripCount = 0; sendOk(); });
+  server.on("/api/peakreset", HTTP_POST, handlePeakReset);
   server.on("/api/buzzer", HTTP_POST, handleSetBuzzer);
   server.on("/api/breath", HTTP_POST, handleSetBreath);
   server.onNotFound([]() {
-    if (apMode) server.send(200, "text/html", PAGE_WIFI);   // captive portal probe
+    if (viaAccessPoint()) sendWifiPage();   // captive portal probe
     else server.send(404, "text/plain", "Not found");
   });
+  const char *headers[] = { "If-None-Match" };
+  server.collectHeaders(headers, 1);
+  server.enableDelay(false);           // networkTask() does the waiting
 }
+
+// True if this request came from a phone on the "chiller" access point.
+bool viaAccessPoint() {
+  return apMode && server.client().localIP() == WiFi.softAPIP();
+}
+
+// Sends a page straight from flash, or just "not changed" if the browser has it.
+void sendPage(const char *page, size_t length) {
+  char etag[12];
+  snprintf(etag, sizeof(etag), "\"%08lx\"", (unsigned long)esp_rom_crc32_le(0, (const uint8_t *)page, length));
+  server.sendHeader("ETag", etag);
+  server.sendHeader("Cache-Control", "no-cache");   // keep a copy, but ask each time
+  if (server.header("If-None-Match") == etag) {
+    server.setContentLength(length);
+    server.send(304, "text/html", "");
+  } else {
+    server.send_P(200, "text/html", page, length);
+  }
+}
+void sendMainPage() { sendPage(PAGE_MAIN, sizeof(PAGE_MAIN) - 1); }
+void sendWifiPage() { sendPage(PAGE_WIFI, sizeof(PAGE_WIFI) - 1); }
 
 void sendOk() { server.send(200, "text/plain", "ok"); }
 void sendError(const char *message) { server.send(400, "text/plain", message); }
+void sendSaved(bool saved) {
+  if (saved) sendOk();
+  else server.send(500, "text/plain", "In use now, but could not be saved for the next restart");
+}
+
+// Reads a number from the request. False if it is missing or not a number.
+bool numberArg(const char *name, float &value) {
+  String text = server.arg(name);
+  text.trim();
+  char *end;
+  value = strtof(text.c_str(), &end);
+  return text.length() > 0 && *end == '\0' && isfinite(value);
+}
 
 unsigned long msLeft(bool active, unsigned long start, unsigned long duration) {
   unsigned long elapsed = millis() - start;
@@ -697,9 +765,17 @@ const char *resetReason() {
 const char *yn(bool v) { return v ? "true" : "false"; }
 
 void handleStatus() {
-  static char json[1400];
+  static char json[2048];             // about 1300 in use at most
+  int rssi = wifiPhase == WIFI_UP ? WiFi.RSSI() : 0;
+  buildStatus(json, sizeof(json), rssi);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", json);
+}
+
+void buildStatus(char *json, size_t size, int rssi) {
+  StateLock lock;
   unsigned long now = millis();
-  int n = snprintf(json, sizeof(json),
+  size_t n = snprintf(json, size,
     "{\"selected\":%d,\"mode\":%d,\"modeMs\":%lu,\"switchFault\":%s,"
     "\"timer\":%s,\"graceMs\":%lu,"
     "\"pump\":%s,\"compressor\":%s,\"fan\":%s,\"charge\":%s,\"buzzer\":%s,\"lights\":%s,"
@@ -711,6 +787,7 @@ void handleStatus() {
     "\"pumpTripped\":%s,\"pumpRetryMs\":%lu,\"pumpTrips\":%u,\"pumpTripV\":%.2f,"
     "\"pumpLimitV\":%.2f,\"railV\":%.2f,\"railAdc\":%d,\"railPeakV\":%.2f,"
     "\"buzzerHz\":%d,\"idleBreathMs\":%d,\"runBreathMs\":%d,\"uptimeMs\":%lu,\"reset\":\"%s\","
+    "\"updating\":%s,\"rssi\":%d,\"wifiDrops\":%u,\"otaResult\":\"%s\","
     "\"test\":\"%s\",\"testMs\":%lu,\"blocked\":{",
     selectedMode, currentMode,
     msLeft(currentMode != selectedMode, selectedAt, MODE_DELAY_MS), yn(switchFault),
@@ -726,160 +803,265 @@ void handleStatus() {
     yn(pumpTripped), msLeft(pumpTripped, pumpTripAt, PUMP_RETRY_MS), pumpTripCount, toVolts(pumpTripAdc),
     toVolts(pumpLimit), toVolts(railAdc), railAdc, toVolts(railPeak),
     buzzerHz, idleBreathMs, runBreathMs, now, resetReason(),
+    yn(updating), rssi, wifiDrops, otaResult,
     TESTS[activeTest].name, msLeft(activeTest != TEST_NONE, testStart, TESTS[activeTest].durationMs));
 
-  for (int t = TEST_NONE + 1; t < TEST_COUNT; t++) {
+  for (int t = TEST_NONE + 1; t < TEST_COUNT && n < size; t++) {
     const char *why = testBlockedReason((Test)t);
-    n += snprintf(json + n, sizeof(json) - n, "%s\"%s\":\"%s\"",
+    n += snprintf(json + n, size - n, "%s\"%s\":\"%s\"",
                   t > 1 ? "," : "", TESTS[t].name, why ? why : "");
   }
-  snprintf(json + n, sizeof(json) - n, "}}");
-  server.sendHeader("Cache-Control", "no-store");
-  server.send(200, "application/json", json);
+  if (n < size) snprintf(json + n, size - n, "}}");
 }
 
 // name=pump starts a test, name= (empty) stops whichever is running.
 void handleTest() {
   String name = server.arg("name");
-  if (name.length() == 0) {
-    activeTest = TEST_NONE;
-    return sendOk();
+  int t = TEST_NONE;
+  if (name.length() > 0) {
+    t = TEST_NONE + 1;
+    while (t < TEST_COUNT && name != TESTS[t].name) t++;
+    if (t == TEST_COUNT) return sendError("Unknown test");
   }
-  for (int t = TEST_NONE + 1; t < TEST_COUNT; t++) {
-    if (name != TESTS[t].name) continue;
-    const char *why = testBlockedReason((Test)t);
-    if (why) return sendError(why);
-    activeTest = (Test)t;
+  const char *why = startTest((Test)t);
+  if (why) sendError(why);
+  else sendOk();
+}
+
+// Returns why it could not start, or nullptr. TEST_NONE stops the running test.
+const char *startTest(Test t) {
+  StateLock lock;
+  if (t != TEST_NONE) {
+    const char *why = testBlockedReason(t);
+    if (why) return why;
     testStart = millis();
     DBG("[TEST] %s started\n", TESTS[t].name);
-    return sendOk();
   }
-  sendError("Unknown test");
+  activeTest = t;
+  return nullptr;
+}
+
+void handleClearFault() {
+  { StateLock lock; faultClearRequested = fault; }
+  sendOk();
+}
+
+void handlePeakReset() {
+  { StateLock lock; railPeak = 0; pumpTripCount = 0; }
+  sendOk();
 }
 
 void handleSetCapacitor() {
-  float lowV = server.arg("low").toFloat();
-  float highV = server.arg("high").toFloat();
+  float lowV, highV;
+  if (!numberArg("low", lowV) || !numberArg("high", highV)) return sendError("Enter both voltages");
   int low = toAdc(lowV);
   int high = toAdc(highV);
   if (highV > ADC_REF_V) return sendError("The highest voltage the sensor can read is 3.30 V");
   if (low < CAP_LOW_FLOOR) return sendError("Discharged level must be at least 0.05 V");
   if (!capLevelsValid(low, high)) return sendError("Charged level must be at least 0.17 V above discharged");
-  // Raising the drained level during a run would cut the rest that follows it.
-  if (compPhase != COMP_IDLE) return sendError("Stop the compressor first");
-  capLow = low;
-  capHigh = high;
-  saveInt("capdis", capLow);
-  saveInt("capchg", capHigh);
-  sendOk();
+  bool idle;
+  {
+    // Raising the drained level during a run would cut the rest that follows it.
+    StateLock lock;
+    idle = compPhase == COMP_IDLE;
+    if (idle) {
+      capLow = low;
+      capHigh = high;
+    }
+  }
+  if (!idle) return sendError("Stop the compressor first");
+  bool savedLow = saveInt("capdis", low);
+  bool savedHigh = saveInt("capchg", high);
+  sendSaved(savedLow && savedHigh);
 }
 
 // 0 turns the cutoff off for calibration. It is not saved, so a restart always
 // brings the protection back.
 void handleSetPumpLimit() {
-  String v = server.arg("volts");
-  if (v.length() == 0) return sendError("Enter a voltage");
-  float volts = v.toFloat();
+  float volts;
+  if (!numberArg("volts", volts)) return sendError("Enter a voltage");
   if (volts < 0 || volts > ADC_REF_V) return sendError("Enter a value from 0 to 3.30 V");
-  pumpLimit = toAdc(volts);
-  if (pumpLimit > 0) saveInt("adcmax", pumpLimit);
-  sendOk();
+  int limit = toAdc(volts);
+  { StateLock lock; pumpLimit = limit; }
+  sendSaved(limit == 0 || saveInt("adcmax", limit));
 }
 
 void handleSetBuzzer() {
-  int hz = server.arg("hz").toInt();
-  if (hz < BUZZER_HZ_MIN || hz > BUZZER_HZ_MAX) return sendError("Enter a pitch from 100 to 8000 Hz");
-  buzzerHz = hz;
-  saveInt("buzzerhz", buzzerHz);
-  if (toneOn) tone(PIN_BUZZER, buzzerHz);
-  sendOk();
+  float hz;
+  if (!numberArg("hz", hz) || hz < BUZZER_HZ_MIN || hz > BUZZER_HZ_MAX) return sendError("Enter a pitch from 100 to 8000 Hz");
+  {
+    StateLock lock;
+    buzzerHz = (int)hz;
+    if (toneOn) tone(PIN_BUZZER, buzzerHz);
+  }
+  sendSaved(saveInt("buzzerhz", (int)hz));
 }
 
 void handleSetBreath() {
-  int idle = (int)(server.arg("idle").toFloat() * 1000 + 0.5f);
-  int running = (int)(server.arg("running").toFloat() * 1000 + 0.5f);
-  if (running < BREATH_MS_MIN || idle > BREATH_MS_MAX) return sendError("Enter times from 0.5 to 30 seconds");
+  float idleS, runningS;
+  if (!numberArg("idle", idleS) || !numberArg("running", runningS) ||
+      runningS * 1000 < BREATH_MS_MIN || idleS * 1000 > BREATH_MS_MAX) return sendError("Enter times from 0.5 to 30 seconds");
+  int idle = (int)(idleS * 1000 + 0.5f);
+  int running = (int)(runningS * 1000 + 0.5f);
   if (!breathsValid(idle, running)) return sendError("Running must be faster (fewer seconds) than idle");
-  idleBreathMs = idle;
-  runBreathMs = running;
-  saveInt("breathms", idleBreathMs);
-  saveInt("runbreathms", runBreathMs);
-  sendOk();
+  {
+    StateLock lock;
+    idleBreathMs = idle;
+    runBreathMs = running;
+  }
+  bool savedIdle = saveInt("breathms", idle);
+  bool savedRunning = saveInt("runbreathms", running);
+  sendSaved(savedIdle && savedRunning);
 }
 
 // ================================== WIFI =================================
-// Polled from loop(), never blocks. If the saved network cannot be reached the
-// "chiller" access point comes up, and the saved network keeps being retried.
+// Never gives up on the saved network. After AP_AFTER_TRIES failed attempts the
+// "chiller" access point comes up as well. It goes again once the saved network
+// is back and nobody is using it.
 const char *HOSTNAME = "chiller";
-const unsigned long WIFI_TIMEOUT_MS = 10000;
-const unsigned long WIFI_RETRY_MS = 3000;
+const unsigned long WIFI_TIMEOUT_MS  = 12000;   // one attempt
+const unsigned long WIFI_RETRY_MS    = 2000;    // between attempts
+const unsigned int  AP_AFTER_TRIES   = 3;
+const unsigned long AP_LINGER_MS     = 300000;  // longest it stays for a phone once WiFi is back
+// An attempt makes the radio leave the access point's channel, which drops
+// phones off it. So try less often then, and rarely while a phone is on it.
+const unsigned long AP_RETRY_MS      = 30000;
+const unsigned long AP_BUSY_RETRY_MS = 300000;
+
+void networkTask(void *) {
+  WiFi.persistent(false);               // the settings are ours, so do not write them to flash twice
+  WiFi.setHostname(HOSTNAME);           // only takes effect before the radio starts
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);                 // sleeping between beacons makes the page slow and drops packets
+  WiFi.setAutoReconnect(false);         // serviceWifi() does the retrying
+  registerRoutes();
+  server.begin();                       // listens on the network and the access point alike
+  startWifi();
+
+  for (;;) {
+    serviceWifi();
+    if (wifiPhase == WIFI_UP) ArduinoOTA.handle();
+    server.handleClient();
+    delay(5);
+  }
+}
+
+void setWifiPhase(WifiPhase phase) {
+  wifiPhase = phase;
+  wifiPhaseAt = millis();
+}
 
 void startWifi() {
-  wifiAttemptAt = millis();
-  wifiPhase = WIFI_CONNECTING;
-  WiFi.mode(apMode ? WIFI_AP_STA : WIFI_STA);
-  WiFi.setHostname(HOSTNAME);
+  WiFi.disconnect(false, false, 1000);  // begin() is refused while an older attempt is going
   WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
   WiFi.setTxPower(WIFI_POWER_8_5dBm);   // right after begin()
+  setWifiPhase(WIFI_CONNECTING);
   DBG("[WIFI] connecting\n");
 }
 
 void startAccessPoint() {
   apMode = true;
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(HOSTNAME);
+  WiFi.softAP(HOSTNAME);                // adds the access point, the station side stays on
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
   dnsServer.start(53, "*", WiFi.softAPIP());
-  server.begin();
   DBG("[WIFI] access point up at %s\n", WiFi.softAPIP().toString().c_str());
 }
 
+void stopAccessPoint() {
+  dnsServer.stop();
+  WiFi.softAPdisconnect(true);
+  apMode = false;
+  DBG("[WIFI] access point off\n");
+}
+
 void onWifiConnected() {
-  wifiPhase = WIFI_UP;
-  wifiAttemptAt = millis();
-  if (apMode) {
-    dnsServer.stop();
-    WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_STA);
-    apMode = false;
-  }
-  server.begin();
+  setWifiPhase(WIFI_UP);
+  wifiFailedTries = 0;
   if (!otaReady) {
     otaReady = true;
-    ArduinoOTA.setHostname(HOSTNAME);   // also starts mDNS: chiller.local
-    ArduinoOTA.begin();
-    MDNS.addService("http", "tcp", 80);
+    startOta();
   }
   DBG("[WIFI] connected, http://%s/\n", WiFi.localIP().toString().c_str());
 }
 
 void serviceWifi() {
-  if (wifiReconnectRequested) {
+  if (wifiReconnectRequested) {         // new network details were saved
     wifiReconnectRequested = false;
+    wifiFailedTries = 0;
     startWifi();
     return;
   }
-  bool connected = WiFi.status() == WL_CONNECTED;
-  if (connected) {
+  if (WiFi.STA.hasIP()) {
     if (wifiPhase != WIFI_UP) onWifiConnected();
-  } else if (wifiPhase == WIFI_CONNECTING) {
-    if (millis() - wifiAttemptAt >= WIFI_TIMEOUT_MS) {
-      wifiPhase = WIFI_WAITING;
-      if (!apMode) startAccessPoint();
-    }
-  } else if (millis() - wifiAttemptAt >= WIFI_RETRY_MS) {
-    startWifi();
+    if (apMode && (WiFi.softAPgetStationNum() == 0 || millis() - wifiPhaseAt >= AP_LINGER_MS)) stopAccessPoint();
+    return;
   }
+  if (wifiPhase == WIFI_UP) {
+    DBG("[WIFI] connection lost\n");
+    wifiDrops++;
+    startWifi();
+    return;
+  }
+
+  if (wifiPhase == WIFI_CONNECTING && millis() - wifiPhaseAt >= WIFI_TIMEOUT_MS) {
+    WiFi.disconnect();                  // stop searching, so the access point can be used
+    setWifiPhase(WIFI_WAITING);
+    if (++wifiFailedTries >= AP_AFTER_TRIES && !apMode) startAccessPoint();
+  }
+
+  if (wifiPhase == WIFI_WAITING) {
+    unsigned long wait = !apMode ? WIFI_RETRY_MS : WiFi.softAPgetStationNum() > 0 ? AP_BUSY_RETRY_MS : AP_RETRY_MS;
+    if (millis() - wifiPhaseAt >= wait) startWifi();
+  }
+}
+
+// Over-the-air updates. The upload ends in a restart, which would cut a running
+// compressor dead, so everything is wound down as soon as one starts. If the
+// upload fails, whatever the switch asks for starts again by the normal rules.
+void setUpdating(bool on) {
+  StateLock lock;
+  updating = on;
+}
+
+bool compressorStopped() {
+  StateLock lock;
+  return !compressorOn;
+}
+
+// Keeps the reason for the web page. The PC only ever says "No response".
+void onOtaError(ota_error_t error) {
+  setUpdating(false);
+  switch (error) {
+    case OTA_BEGIN_ERROR:   otaResult = "No room for an update, check the partition scheme"; break;
+    case OTA_CONNECT_ERROR: otaResult = "Could not reach the computer, check its firewall";  break;
+    case OTA_RECEIVE_ERROR: otaResult = "The upload stopped part way";                       break;
+    default:                // also follows a connect error, so do not hide that
+      if (!otaResult[0]) otaResult = "The upload was incomplete or damaged";
+      break;
+  }
+  DBG("[OTA] failed: %s\n", otaResult);
+}
+
+void startOta() {
+  ArduinoOTA.setHostname(HOSTNAME);     // also starts mDNS: chiller.local
+  ArduinoOTA.onStart([]() { otaResult = ""; setUpdating(true); });
+  ArduinoOTA.onError(onOtaError);
+  ArduinoOTA.onEnd([]() { while (!compressorStopped()) delay(50); });   // at most the stop delay
+  ArduinoOTA.begin();
+  MDNS.addService("http", "tcp", 80);
 }
 
 void handleSaveWifi() {
   String ssid = server.arg("ssid");
-  if (ssid.length() == 0) return sendError("Enter a network name");
+  String pass = server.arg("pass");
+  if (ssid.length() == 0 || ssid.length() > 32) return sendError("Enter a network name of up to 32 characters");
+  if (pass.length() > 0 && (pass.length() < 8 || pass.length() > 63)) return sendError("The password must have 8 to 63 characters, or be empty for an open network");
   wifiSsid = ssid;
-  wifiPass = server.arg("pass");
+  wifiPass = pass;
   prefs.begin("chiller", false);
   prefs.putString("ssid", wifiSsid);
   prefs.putString("pass", wifiPass);
   prefs.end();
-  server.send(200, "text/html", PAGE_WIFI_SAVED);
-  wifiReconnectRequested = true;        // on the next loop, after this reply is sent
+  server.send_P(200, "text/html", PAGE_WIFI_SAVED);
+  wifiReconnectRequested = true;        // on the next pass, after this reply is sent
 }
