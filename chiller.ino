@@ -56,6 +56,7 @@ const unsigned long DEBOUNCE_MS          = 100;    // switch and timer contact
 const unsigned long MODE_DELAY_MS        = 2000;   // switch moved -> outputs follow
 const unsigned long TIMER_GRACE_MS       = 120000; // keep a live run going after the timer ends
 const unsigned long CHARGE_TIMEOUT_MS    = 30000;  // capacitor must charge within this
+const unsigned long DRAINED_STEADY_MS    = 1000;   // must read drained this long, so a glitch cannot start it
 const unsigned long DISCHARGE_WARN_MS    = 10000;  // say so if draining takes longer
 const unsigned long FAULT_REST_MS        = 5000;   // a fault cannot be cleared sooner
 const unsigned long COMPRESSOR_MIN_RUN_MS   = 5000;
@@ -170,6 +171,11 @@ bool stopping = false;               // demand gone, contacts held for the off-d
 unsigned long stopStart = 0;
 bool draining = false;               // wanted, but waiting for the capacitor to drain
 unsigned long drainStart = 0;
+bool capLowSeen = false;             // charge output off and reading at or below capLow
+unsigned long capLowSince = 0;
+bool drainTiming = false;            // measuring how long the capacitor takes to drain
+unsigned long drainTimingStart = 0;
+unsigned long lastDrainMs = 0;
 
 // Compressor fault: latched until cleared on purpose
 bool fault = false;
@@ -397,16 +403,40 @@ void updateFaultReset() {
   }
 }
 
+// True once the capacitor has read drained without a break for DRAINED_STEADY_MS.
+// Also measures how long the drain took, for the web page.
+bool updateDrain() {
+  bool low = !charging && capAdc <= capLow;
+  if (low && !capLowSeen) capLowSince = millis();
+  capLowSeen = low;
+  bool drained = low && millis() - capLowSince >= DRAINED_STEADY_MS;
+
+  if (charging) {
+    drainTiming = true;
+    drainTimingStart = millis();
+  } else if (drainTiming && drained) {
+    drainTiming = false;
+    lastDrainMs = capLowSince - drainTimingStart;
+  }
+  return drained;
+}
+
 // The start lockout, and the only writer of the charge and compressor pins:
 //
-//   IDLE      leaves only when the capacitor is seen discharged (<= capLow)
+//   IDLE      leaves only when the capacitor has read discharged (<= capLow)
+//             for DRAINED_STEADY_MS with the charge output off
 //   CHARGING  closes the contacts only when it is seen charged (>= capHigh),
 //             and faults if that takes longer than CHARGE_TIMEOUT_MS
 //   RUNNING   holds the contacts for the minimum run time and the off-delay
 //
+// The drain is the compressor's rest period: every stop leaves the capacitor
+// charged, and there is no other way back to CHARGING. It also survives a reboot,
+// because the charge is in the capacitor and not in memory.
+//
 // A capacitor that is slow to drain is not a fault. It cannot do any harm while
 // the contacts are open, so the start just waits for it.
 void updateCompressor() {
+  bool drained = updateDrain();
   bool closeContacts = false;
   bool chargeCap = false;
   bool wait = false;
@@ -415,7 +445,7 @@ void updateCompressor() {
     compPhase = COMP_IDLE;
   } else if (compPhase == COMP_IDLE) {
     if (wantCompressor) {
-      if (capAdc <= capLow) {
+      if (drained) {
         compPhase = COMP_CHARGING;
         chargeStart = millis();
       } else {
@@ -627,6 +657,7 @@ void handleStatus() {
     "\"pump\":%s,\"compressor\":%s,\"fan\":%s,\"charge\":%s,\"buzzer\":%s,\"lights\":%s,"
     "\"wantPump\":%s,\"wantCompressor\":%s,"
     "\"phase\":%d,\"runMs\":%lu,\"stopping\":%s,\"stopMs\":%lu,\"draining\":%s,\"slowDrain\":%s,"
+    "\"drainMs\":%lu,\"lastDrainMs\":%lu,"
     "\"capV\":%.2f,\"capAdc\":%d,\"capLowV\":%.2f,\"capHighV\":%.2f,"
     "\"fault\":%s,\"faultText\":\"%s\",\"faultClearing\":%s,\"faultAgoMs\":%lu,"
     "\"pumpTripped\":%s,\"pumpRetryMs\":%lu,\"pumpTrips\":%u,\"pumpTripV\":%.2f,"
@@ -641,6 +672,7 @@ void handleStatus() {
     compPhase, compressorOn ? now - runStart : 0UL, yn(stopping),
     max(msLeft(stopping, stopStart, COMPRESSOR_OFF_DELAY_MS), msLeft(stopping, runStart, COMPRESSOR_MIN_RUN_MS)),
     yn(draining), yn(draining && now - drainStart >= DISCHARGE_WARN_MS),
+    drainTiming && !charging ? now - drainTimingStart : 0UL, lastDrainMs,
     toVolts(capAdc), capAdc, toVolts(capLow), toVolts(capHigh),
     yn(fault), faultText, yn(faultClearRequested), faultText[0] ? now - faultAt : 0UL,
     yn(pumpTripped), msLeft(pumpTripped, pumpTripAt, PUMP_RETRY_MS), pumpTripCount, toVolts(pumpTripAdc),

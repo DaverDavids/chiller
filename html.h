@@ -126,6 +126,7 @@ a{color:var(--act)}
   <div class="gauge"><div id="fill"></div>
     <div class="mark" id="mLow"><span></span></div><div class="mark" id="mHigh"><span></span></div></div>
   <p>Now <b id="capNow" class="num"></b> <span id="capDoing" class="dim"></span></p>
+  <p class="dim num" id="lastDrain"></p>
   <form id="capForm">
     <div class="field"><label for="high">Start compressor at</label><input id="high" type="number" inputmode="decimal" step="0.01" min="0" max="3.3" required><span class="unit">V</span></div>
     <div class="field"><label for="low">Counts as drained at</label><input id="low" type="number" inputmode="decimal" step="0.01" min="0" max="3.3" required><span class="unit">V</span></div>
@@ -313,7 +314,10 @@ function render() {
   text($('mLow').firstChild, 'drained ' + volts(s.capLowV));
   text($('mHigh').firstChild, 'start ' + volts(s.capHighV));
   text($('capNow'), volts(s.capV));
-  text($('capDoing'), s.charge ? 'charging' : s.capV > s.capLowV ? 'not drained yet' : 'drained');
+  text($('capDoing'), s.charge ? 'charging' : s.drainMs ? 'draining for ' + span(s.drainMs)
+    : s.capV > s.capLowV ? 'not drained yet' : 'drained');
+  text($('lastDrain'), 'Last drain took ' + (s.lastDrainMs ? (s.lastDrainMs / 1000).toFixed(1) + ' s' : '(not measured yet)')
+    + '. This is the wait between compressor runs.');
   fill('low', s.capLowV.toFixed(2)); fill('high', s.capHighV.toFixed(2));
   fill('volts', s.pumpLimitV.toFixed(2)); fill('hz', s.buzzerHz);
 
