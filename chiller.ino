@@ -1,113 +1,23 @@
 /*
   Chiller - ESP32-C3 Super Mini firmware
-  HVAC compressor + pump controller with a hysteretic capacitor charge
-  interlock, mode-select switch, flashing red status LEDs, WiFi (STA +
-  captive-portal fallback), OTA, mDNS, flash-persisted settings, and a
-  web UI for live status + manual function testing.
 
-  Pin map:
-    GPIO0   - ADC: capacitor voltage sense (charge interlock)
-    GPIO1   - Capacitor charge output (LOW at boot)
-    GPIO2   - ADC: 12V rail current sense (pump stall ceiling / fan floor)
-    GPIO3   - Switch position 3 input (CHILLER ONLY) [active low, pull-up]
-    GPIO4   - SYSTEM ENABLE input from the external mechanical timer
-              [ACTIVE LOW, pull-up: pin HIGH = timer idle, pin pulled LOW =
-              timer's enable contact closed = system enabled]
-    GPIO5   - Fan output
-    GPIO6   - Compressor output (see CAPACITOR INTERLOCK below)
-    GPIO7   - 12V enable output (powers the pump)
-    GPIO8   - Buzzer output
-    GPIO9   - 5V enable output
-    GPIO10  - Switch position 4 input (BOTH)       [active low, pull-up]
-    GPIO20  - Switch position 2 input (PUMP ONLY)  [active low, pull-up]
-    GPIO21  - Red status LEDs, PWM output (LOW at boot)
-    n/a     - Switch position 1 input (OFF) - NOT WIRED, see PIN_SWITCH_1
+  A 4-position switch picks what runs, an external mechanical timer decides
+  whether anything may run at all:
 
-  MODE LOGIC (from 4-position switch):
-    Switch inputs are ACTIVE LOW: a position is "active" when its pin is
-    pulled to GND by the switch, otherwise the internal pull-up holds it
-    HIGH.
-    Position 1 (not wired) -> everything off. It is selected implicitly:
-      whenever none of positions 2/3/4 are active, the switch is in position 1.
-    Position 2 -> pump only (12V enable), compressor never requested
-    Position 3 -> chiller only (compressor path)
-    Position 4 -> pump AND chiller both requested simultaneously
-    A newly selected position is NOT acted on straight away - the previous
-    position keeps running for MODE_SWITCH_DELAY_MS first, so the outputs as
-    well as the LEDs wait it out. See updateModeSelection().
+    1  Off       nothing runs (not wired: "no other position active" means Off)
+    2  Pump      pump
+    3  Chiller   compressor + condenser fan
+    4  Both      pump + compressor + condenser fan
 
-  SYSTEM ENABLE (external mechanical timer, GPIO4):
-    GPIO4 is NOT a microcontroller timer and has nothing to do with the
-    software timeouts in this sketch. It is a single input wired to the
-    enable contact of an EXTERNAL MECHANICAL TIMER - the kind with a real
-    clock dial that a person winds up and that closes a contact for a set
-    number of hours. The timer is the master on/off for the whole machine.
-    Its contact is normally OPEN, so the pin idles HIGH, and the timer pulls
-    it LOW while it is running. The input is therefore ACTIVE LOW and is
-    configured with an internal pull-UP.
-    The switch says WHICH loads to run; the mechanical timer says WHETHER to
-    run anything at all. Both are required, in every mode, with no exceptions:
-      - Nothing starts unless the timer's enable contact is closed. On boot,
-        or with the timer wound down, the switch can be sitting in CHILLER
-        and the outputs are still configured but completely idle.
-      - PUMP_ONLY is gated by it too, not just the compressor path.
-    If the timer's contact OPENS mid-run, the outputs are deliberately kept
-    running for SYSTEM_ENABLE_HOLD_MS (2 minutes) so the user has a chance to
-    wind the timer or move the switch and pick the run back up without a
-    cold restart. Moving the mode switch re-arms that window, including moving
-    it to a different mode and straight back again, which is the intended way
-    to restart. The status LEDs keep flashing throughout, so a machine
-    sitting in that window looks alive rather than switched off.
+  When the switch moves, the lights flash fast and the buzzer clicks straight
+  away. The outputs follow MODE_DELAY_MS later, with a longer beep.
 
-  STATUS LEDS:
-    Plain red LEDs on one PWM output. Dark when off, flashing in any running
-    mode, and flashing fast while a mode change is being held for
-    MODE_SWITCH_DELAY_MS. See updateStatusLeds() and the settings by PIN_LED.
+  loop() reads top to bottom: inputs -> mode -> lockouts -> outputs -> network.
+  Each output pin is written in exactly one place. The capacitor charge and
+  compressor pins are written ONLY in updateCompressor(); do not add another
+  digitalWrite() on either of them.
 
-  CAPACITOR INTERLOCK (the compressor start path):
-    The capacitor is charged by holding the charge output (GPIO1) HIGH, and
-    that output is only ever energized while the compressor is running. Once
-    the compressor is off the capacitor bleeds back down, and the compressor
-    output may not go HIGH again until the capacitor has been seen at or
-    below CAP_DISCHARGED_ADC_MAX. So a start can never land on a charged
-    capacitor, and a restart can never skip the discharge. The sequence is
-    hysteretic on two thresholds of the capacitor sense (GPIO0) and lives
-    entirely in updateCompressorInterlock(), which is the ONLY function that
-    writes the charge output or the compressor output. There is no flag,
-    endpoint, or state that reaches the compressor without passing through it.
-    A start requires nothing but a proven discharged capacitor; charging must
-    complete within PRECHARGE_TIMEOUT_MS or the fault latches rather than
-    closing the contacts anyway. The 12V current sense (GPIO2) plays NO part in
-    this interlock - it is a rail monitor belonging to the pump and the fan, see
-    the section below.
-
-  PUMP ANTI-SHORT-CYCLE:
-    The 12V enable output (GPIO7) is NOT switched off the instant pump demand
-    drops. It's held on for PUMP_OFF_DELAY_MS after demand goes away so that
-    flipping through switch positions doesn't stop/restart the pump every time
-    - see update12VEnable().
-
-  12V CURRENT SENSE (GPIO2) - A RAIL MONITOR, NOT A COMPRESSOR SENSOR:
-    It reads everything on the 12V rail, which is the fan plus the pump. It is
-    read against two limits, and neither of them belongs to the compressor:
-      - a CEILING (PUMP_STALL_ADC_MAX) for the pump. Above it the pump is
-        stalled or jammed, so the 12V enable is cut on that very loop and the
-        pump stays cut until the rail has been clean for PUMP_STALL_RETRY_MS.
-        That hold is latched across a mode change on purpose.
-      - a FLOOR (FAN_RUN_ADC_MIN) for the fan, checked only while the
-        compressor runs. Currently 0, which no reading can fall below, so the
-        check is inert until a real running current is measured. It reports
-        only; it never opens the compressor contacts, because an uncalibrated
-        floor would otherwise stop a healthy chiller.
-    The compressor is interlocked by its own capacitor, not by this sensor. The
-    contacts close on "capacitor proven charged" alone. GPIO7 is the PUMP enable
-    only - it is not the rail for the whole machine - so cutting the pump on a
-    stall leaves a running chiller completely unaffected.
-
-  SAFETY NOTE: PIN_CAP_CHARGE and PIN_COMPRESSOR are written in exactly one
-  place, updateCompressorInterlock(). Do not add any other digitalWrite() on
-  either pin elsewhere. PIN_12V_EN is written in exactly one place,
-  update12VEnable().
+  Needs ESP32 Arduino core 3.x.
 */
 
 #include <WiFi.h>
@@ -119,1905 +29,763 @@
 #include <Secrets.h>   // must define MYSSIDIOT and MYPSKIOT
 #include "html.h"
 
-// ============================== DEBUG =================================
 #define DEBUG 1
 #if DEBUG
-  #define DBG_BEGIN(x)      Serial.begin(x)
-  #define DBG_PRINT(x)      Serial.print(x)
-  #define DBG_PRINTLN(x)    Serial.println(x)
-  #define DBG_PRINTF(...)   Serial.printf(__VA_ARGS__)
+  #define DBG(...) Serial.printf(__VA_ARGS__)
 #else
-  #define DBG_BEGIN(x)
-  #define DBG_PRINT(x)
-  #define DBG_PRINTLN(x)
-  #define DBG_PRINTF(...)
+  #define DBG(...)
 #endif
 
-// Throttle for the noisy/periodic debug prints (safety check, status, etc.)
-// so serial doesn't get spammed every single loop() iteration.
-const unsigned long DEBUG_PRINT_INTERVAL_MS = 2000; // TODO: tune to taste
+// ================================ PINS ===================================
+const int PIN_CAP_SENSE  = 0;   // ADC: capacitor voltage
+const int PIN_CAP_CHARGE = 1;   // capacitor charge output
+const int PIN_RAIL_SENSE = 2;   // ADC: 12V rail current (pump + fan)
+const int PIN_SWITCH_3   = 3;   // chiller only, active low
+const int PIN_TIMER      = 4;   // mechanical timer contact, active low
+const int PIN_FAN        = 5;   // condenser fan
+const int PIN_COMPRESSOR = 6;
+const int PIN_PUMP       = 7;   // 12V enable, feeds the pump only
+const int PIN_BUZZER     = 8;
+const int PIN_5V         = 9;   // strapping pin: must be HIGH at reset
+const int PIN_SWITCH_4   = 10;  // pump + chiller, active low
+const int PIN_SWITCH_2   = 20;  // pump only, active low
+const int PIN_LED        = 21;  // red status LEDs, PWM, HIGH = lit
 
-// ============================= NETWORK =================================
-#define HOSTNAME "chiller"
-const unsigned long WIFI_CONNECT_TIMEOUT_MS = 10000;
-const unsigned long WIFI_RETRY_INTERVAL_MS  = 3000;
+// =============================== TIMING ==================================
+const unsigned long DEBOUNCE_MS          = 100;    // switch and timer contact
+const unsigned long MODE_DELAY_MS        = 2000;   // switch moved -> outputs follow
+const unsigned long TIMER_GRACE_MS       = 120000; // keep a live run going after the timer ends
+const unsigned long CHARGE_TIMEOUT_MS    = 30000;  // capacitor must charge within this
+const unsigned long DISCHARGE_WARN_MS    = 10000;  // say so if draining takes longer
+const unsigned long FAULT_REST_MS        = 5000;   // a fault cannot be cleared sooner
+const unsigned long COMPRESSOR_MIN_RUN_MS   = 5000;
+const unsigned long COMPRESSOR_OFF_DELAY_MS = 5000; // switching back within this resumes the run
+const unsigned long PUMP_RETRY_MS        = 5000;   // rail must be clean this long after an overcurrent
 
-// Connection is a non-blocking state machine rather than a blocking
-// wait-for-connected loop. A blocking attempt would stall loop() for up to
-// WIFI_CONNECT_TIMEOUT_MS, and loop() is what runs the compressor interlock -
-// so every retry would delay the compressor interlock by that much, with the
-// contacts held closed. Never block here.
-enum WifiPhase {
-  WIFI_PHASE_IDLE,       // not connected, no attempt in flight
-  WIFI_PHASE_CONNECTING, // attempt in flight, being polled each loop
-  WIFI_PHASE_CONNECTED   // STA up and usable
-};
-WifiPhase wifiPhase = WIFI_PHASE_IDLE;
-unsigned long wifiConnectStart = 0;
-unsigned long lastWifiAttempt = 0;
-bool otaReady = false;
-bool mdnsReady = false;
-// Set by handleSave() so the next loop() starts a connect attempt with the new
-// credentials. Using a flag rather than delay() keeps the interlock running.
-bool wifiReconnectRequested = false;
-
-// ============================= PIN MAP ==================================
-#define PIN_CAP_SENSE  0   // ADC1 channel, capacitor voltage sense
-#define PIN_CAP_CHARGE 1   // capacitor charge output, LOW at boot
-#define PIN_ADC_12V    2   // ADC1 channel, 12V current sense
-#define PIN_SYSTEM_ENABLE 4  // external mechanical timer's enable contact
-#define PIN_FAN        5
-#define PIN_BUZZER     8
-#define PIN_12V_EN     7   // 12V enable - PUMP ONLY, not the whole rail
-#define PIN_COMPRESSOR 6
-#define PIN_5V_EN      9
-
-// Mode-select switch inputs (one-of-four rotary/slide switch), active low.
-#define PIN_SWITCH_1   -1  // position 1 - OFF. NOT WIRED: no pin assigned yet.
-                          // Any negative value reads permanently inactive, so
-                          // the pin itself can never select anything. Position 1
-                          // does not need it: getSwitchMode() picks OFF whenever
-                          // none of the wired positions are active, so parking
-                          // the switch here still turns everything off.
-#define PIN_SWITCH_2   20  // position 2 - pump only
-#define PIN_SWITCH_3   3   // position 3 - chiller only
-#define PIN_SWITCH_4   10  // position 4 - pump + chiller
-
-// Red status LEDs, all driven together from one PWM output, HIGH = lit. Drive
-// them through a transistor or MOSFET, not straight from the pin, unless it is a
-// single small LED with a series resistor.
-// GPIO21 is the hardware UART0 TX pin, so the LEDs may flicker while the boot
-// ROM prints, and Serial debug has to run over the native USB port (GPIO18/19).
-#define PIN_LED        21
-
-// ========================= STATUS LED SETTINGS ===========================
-const uint8_t LED_BRIGHTNESS = 200;              // PWM duty while lit, 0-255
-const unsigned long LED_FLASH_MS = 500;          // on time = off time, mode running
-const unsigned long LED_FLASH_PENDING_MS = 100;  // same, mode change pending
-
-// tone() takes the lowest free LEDC channel, and on ESP32 core 3.0/3.1 channels
-// share a timer in pairs (0+1, 2+3, 4+5). Channel 4 keeps the LEDs off the
-// buzzer's timer, so a tone cannot change their PWM frequency or brightness.
+// =========================== LIGHTS AND BUZZER ===========================
+const uint8_t LED_BRIGHTNESS = 200;                // PWM duty while lit, 0-255
+const unsigned long LED_SELECTED_MS = 100;         // fast flash: selected, not on yet
+const unsigned long LED_ON_MS       = 500;         // slow flash: running
+const unsigned long LED_BLOCKED_MS  = 2000;        // one short blip per this: cannot run
+// tone() takes the lowest free LEDC channel and channels can share a timer in
+// pairs, so channel 4 keeps the buzzer from changing the LED PWM.
 const uint8_t LED_PWM_CHANNEL = 4;
-const uint32_t LED_PWM_FREQ_HZ = 5000;
-const uint8_t LED_PWM_BITS = 8;
 
-// ==================== SAFETY THRESHOLDS (PSEUDO/TODO) ====================
-// Capacitor charge interlock, read on PIN_CAP_SENSE. Two separate thresholds
-// so the sequence is hysteretic - a start requires a proven-discharged
-// capacitor first, then a proven-charged capacitor before the contacts close.
-// TODO: calibrate both against the real capacitor charge curve on the bench.
-int CAP_DISCHARGED_ADC_MAX = 500; // at/below this the capacitor counts as
-                                  // discharged and a start may be armed
-int CAP_CHARGED_ADC_MIN   = 3000; // at/above this the capacitor counts as
-                                  // charged and the contacts may close
-// 12V current sense (PIN_ADC_12V).
-//
-// This is a RAIL monitor, not a compressor measurement - it has nothing to do
-// with the compressor's own capacitor interlock. It sees everything drawing from
-// the 12V rail, which in practice means the fan (whenever the compressor is
-// running) plus the pump (whenever the 12V enable is on). That is why it is
-// read against a FLOOR and a CEILING rather than as one limit:
-//
-//   PUMP_STALL_ADC_MAX  the ceiling. Above this the pump is drawing too much -
-//                       a stalled or jammed impeller. Cuts the pump instantly.
-//   FAN_RUN_ADC_MIN     the floor, checked only while the compressor is running.
-//                       Below this the fan is not turning - a seized fan on a
-//                       running compressor will cook it. ZERO, so the check is
-//                       inert for now: the sense amplifier's offset and the
-//                       fan's running current have not been measured yet, and
-//                       guessing a floor would trip on noise. Set it once a
-//                       real running-current figure is known.
-//
-// The two overlap on purpose: while the compressor runs the reading includes
-// the fan's baseline, so the ceiling has to sit above that baseline or the pump
-// would be cut for the fan's sake. Calibrate both against a meter.
-//
-// ZERO DISABLES either check, and both are settable from the web UI. That is the
-// calibration escape hatch: with the sense line's offset and gain unknown, a
-// guessed threshold would either trip constantly or never trip, and a pump that
-// gets cut every few seconds is impossible to measure. Setting a threshold to 0
-// turns its check into a pure readout so the real numbers can be captured first.
-//
-// The two are NOT treated the same way on reboot, on purpose:
-//   - The pump ceiling is a real protection that cuts a load, so 0 is never
-//     written to flash. A power cycle always brings it back armed.
-//   - The fan floor only raises a fault, it never cuts anything, and its shipped
-//     default is already 0, so 0 persists normally.
-int PUMP_STALL_ADC_MAX = 500;           // placeholder, 0-4095 (12-bit ADC)
-int FAN_RUN_ADC_MIN    = 0;             // 0 = fan check disabled, see above
-const uint8_t ADC_SAMPLE_COUNT = 8;     // simple averaging, tune later
+const unsigned long BEEP_CLICK_MS = 40;            // switch moved
+const unsigned long BEEP_SHORT_MS = 120;           // now off, or (twice) cannot run
+const unsigned long BEEP_LONG_MS  = 500;           // now on
+const unsigned long BEEP_GAP_MS   = 120;
+const int BUZZER_HZ_MIN = 100;
+const int BUZZER_HZ_MAX = 8000;
 
-// ==================== ADC <-> VOLTS CONVERSION ============================
-// The capacitor sense line reaches GPIO0 through a 1k series resistor with no
-// divider, so the pin sees the capacitor voltage directly and the scaling
-// ratio is 1.0. Change CAP_SENSE_DIVIDER if a divider is ever fitted.
-//
-// The 12V current sense on GPIO2 has its own, separate scaling - it runs through
-// a sense amplifier, and CURRENT_SENSE_DIVIDER is the factor that turns the pin
-// voltage back into the real 12V rail current sense. It is UNCALIBRATED: the
-// placeholder of 1.0 makes the volts readout equal the pin voltage, so treat it
-// as indicative until you measure the real ratio against a known load current.
-//
-// The C3's ADC is measurably nonlinear, especially near the rails, so treat the
-// volts figures as INDICATIVE and calibrate against a multimeter. The interlock
-// itself works entirely in raw ADC counts, so a volts error can never make it
-// unsafe - it would only mis-set a threshold.
-const float ADC_REFERENCE_V     = 3.3f;
-const float CAP_SENSE_DIVIDER   = 1.0f;
-const float CURRENT_SENSE_DIVIDER = 1.0f; // TODO: calibrate against a known load
-const int   ADC_FULL_SCALE      = 4095;
+// ================================ ADC ====================================
+// All comparisons are done in raw counts. Volts are only for the web page and
+// are indicative: the C3 ADC is not linear near the rails.
+const int   ADC_MAX = 4095;
+const float ADC_REF_V = 3.3f;
+const int   CAP_MIN_GAP = 200;       // smallest allowed gap between the two cap settings
+const int   CAP_LOW_FLOOR = 60;      // a "discharged" level below this might never be seen
+const int   DEFAULT_CAP_LOW = 500;   // 0.40 V
+const int   DEFAULT_CAP_HIGH = 3000; // 2.42 V
+const int   DEFAULT_PUMP_LIMIT = 500; // uncalibrated guess
 
-float adcToVoltsScaled(int adc, float divider) {
-  return (adc * (ADC_REFERENCE_V / (float)ADC_FULL_SCALE)) * divider;
-}
+// ================================ TYPES ==================================
+enum Mode : uint8_t { MODE_OFF, MODE_PUMP, MODE_CHILLER, MODE_BOTH };
 
-int voltsToAdcScaled(float volts, float divider) {
-  if (divider <= 0.0f) return 0;
-  float counts = volts / (ADC_REFERENCE_V * divider) * (float)ADC_FULL_SCALE;
-  if (counts < 0.0f) counts = 0.0f;
-  if (counts > (float)ADC_FULL_SCALE) counts = (float)ADC_FULL_SCALE;
-  return (int)(counts + 0.5f);
-}
-
-// Capacitor sense (GPIO0) helpers.
-float adcToVolts(int adc)         { return adcToVoltsScaled(adc, CAP_SENSE_DIVIDER); }
-int   voltsToAdc(float volts)     { return voltsToAdcScaled(volts, CAP_SENSE_DIVIDER); }
-
-// 12V current sense (GPIO2) helpers.
-float currentAdcToVolts(int adc)  { return adcToVoltsScaled(adc, CURRENT_SENSE_DIVIDER); }
-int   currentVoltsToAdc(float v)  { return voltsToAdcScaled(v, CURRENT_SENSE_DIVIDER); }
-
-// Minimum gap that must stay between the two capacitor thresholds, in ADC
-// counts. The gap between them IS the hysteresis band: with it, a start always
-// discharges first and charges second. Enforced on every change so the web UI
-// (or a corrupted flash value) can't collapse the band and let the contacts
-// close on a charged capacitor.
-const int CAP_THRESHOLD_MIN_GAP = 200; // ~0.16V at ratio 1.0
-
-// How long the charge output may be energized without the capacitor reaching
-// CAP_CHARGED_ADC_MIN before the fault latches and the contacts stay open.
-const unsigned long PRECHARGE_TIMEOUT_MS = 30000; // TODO: tune to taste
-
-// How long the capacitor has to reach CAP_DISCHARGED_ADC_MAX after the charge
-// output is released, before it is declared incapable of discharging. Generous:
-// a working bleed path does it in a fraction of a second. This exists because
-// the alternative is not a slow start, it is a compressor that can never start
-// again and never says so - the interlock would sit in WAIT_DISCHARGE for ever
-// with the capacitor sitting charged on the pin.
-const unsigned long CAP_DISCHARGE_TIMEOUT_MS = 10000;
-
-// Once the fault has latched, the chiller demand must be removed for this long
-// before it clears, so a bad capacitor or charge path can't be re-energized by
-// simply bouncing the switch.
-const unsigned long FAULT_RESET_HOLD_MS = 5000; // TODO: tune to taste
-
-// Compressor minimum run time. Once the contacts close they stay closed for at
-// least this long, so a brief demand dip (switch bounce, the mechanical
-// timer's contact flickering) can't short-cycle the compressor.
-// There is no longer any safety trip that bypasses this hold, because the only
-// safety input the compressor has is the capacitor interlock itself. A 12V
-// overcurrent is a PUMP fault and does not touch these contacts.
-const unsigned long COMPRESSOR_MIN_RUN_MS = 5000; // TODO: tune to taste
-
-// Compressor off-delay. SEPARATE from the minimum run time above: once the
-// minimum run time is satisfied, removing demand does not open the contacts
-// straight away - they stay closed for this long first. If demand comes back
-// inside that window the compressor never stopped at all, so it just resumes
-// running: no stop, no capacitor discharge, no re-charge, no contactor cycle.
-//
-// This is why the two are separate. A minimum run time alone cannot do this:
-// once a compressor has been running longer than the minimum, removing demand
-// satisfies the "minimum elapsed" test immediately and it would stop on the
-// spot, then have to discharge and re-charge to restart.
-//
-// The contacts only open when BOTH have elapsed: the minimum run time since
-// the last start, and this off-delay since demand was removed.
-const unsigned long COMPRESSOR_OFF_DELAY_MS = 5000; // TODO: tune to taste
-
-// Switch input debounce. A raw reading only becomes the accepted position
-// after it has been stable this long. Mode switches bounce for a few ms, and
-// any transient 0-or-2-active read is treated as a fault that stops
-// everything, so require a settled reading before acting on it.
-const unsigned long SWITCH_DEBOUNCE_MS = 500; // TODO: tune to taste
-
-// Pump anti-short-cycle hold time. 12V enable stays on this long after pump
-// demand drops, so switching modes doesn't stop/restart the pump every time.
-const unsigned long PUMP_OFF_DELAY_MS = 1000; // TODO: tune to taste
-
-// How long the pump stays cut after a stall, measured from the LAST overcurrent
-// sample rather than from the first. Restarting the clock on every overcurrent
-// sample means the hold can only elapse once the rail has been clean for the
-// whole window, so a pump that trips as soon as it is re-energised never gets
-// to run.
-//
-// Deliberately NOT reset by pump demand dropping. A stall is a real fault and
-// the hold is latched across a mode change: putting the switch to OFF and back
-// again does not buy a free restart, it just burns wall-clock time while the
-// pump stays cut.
-const unsigned long PUMP_STALL_RETRY_MS = 5000; // TODO: tune to taste
-
-// Mode change delay. A newly selected switch position is NOT acted on the
-// moment it is read: the mode actually in effect keeps running the PREVIOUS
-// position for this long first. See updateModeSelection().
-//
-// This gates the hardware, not just the LEDs. The pump and compressor demand
-// flags are derived from the mode in effect, so both outputs wait the window
-// out as well - a switch nudged into a new position and back cannot reach the
-// pump or the compressor, and there is no way to skip a delay by re-reading the
-// switch.
-//
-// The status LEDs flash fast for this same window.
-const unsigned long MODE_SWITCH_DELAY_MS = 3000;
-
-// Buzzer test tone frequency, in Hz. The buzzer is driven as a pulsed square
-// wave at this rate - it is never held at a static DC level, which would either
-// produce no sound (most piezo elements need AC) or overheat the element.
-int buzzerFrequency = 2000;                 // persisted, settable from the web UI
-const int BUZZER_FREQ_MIN = 100;
-const int BUZZER_FREQ_MAX = 8000;
-
-// The two feedback sounds. A short click the instant a new switch position is
-// accepted, and a longer buzz when the mode actually takes effect at the end of
-// the MODE_SWITCH_DELAY_MS hold. Both are one-shot and non-blocking - the tone is
-// started once and left to run to its deadline, so nothing on the safety path
-// ever waits on them.
-const unsigned long BUZZER_POSITION_CLICK_MS = 40;   // very short: a switch click
-const unsigned long BUZZER_MODE_START_MS     = 500;  // longer: mode accepted
-
-// How long the outputs keep running after the external mechanical timer's enable
-// contact OPENS, before everything is released. This is a restart window, not a
-// minimum run time: the user has SYSTEM_ENABLE_HOLD_MS to wind the timer back up,
-// or to move the mode switch (which re-arms the window - see
-// updateSystemEnable()) and pick the run back up without the compressor going
-// through a full stop, capacitor discharge and re-charge.
-//
-// It gates DEMAND only. It cannot switch an output on by itself, and it cannot
-// delay the compressor's own protections: the capacitor interlock and the
-// PRECHARGE_TIMEOUT_MS fault both act inside updateCompressorInterlock() on every
-// loop regardless of demand. It also cannot delay a pump stall cut, which
-// update12VEnable() applies on the first overcurrent sample.
-const unsigned long SYSTEM_ENABLE_HOLD_MS = 120000;  // 2 minutes
-
-// ============================ MODES / STATE ==============================
-enum ChillerMode {
-  MODE_OFF = 0,
-  MODE_PUMP_ONLY,
-  MODE_CHILLER_ONLY,
-  MODE_BOTH
+enum CompressorPhase : uint8_t {
+  COMP_IDLE,      // contacts open, not charging
+  COMP_CHARGING,  // capacitor charging, contacts still open
+  COMP_RUNNING    // contacts closed
 };
-// The debounced switch reading, and the mode actually in effect. They are the
-// same value except during the MODE_SWITCH_DELAY_MS hold after a change:
-// selectedMode is what the operator asked for, currentMode is what is running.
-// updateModeSelection() is the only writer of any of them, so the delay cannot
-// be bypassed by reading currentMode instead.
-ChillerMode selectedMode = MODE_OFF;
-ChillerMode currentMode   = MODE_OFF;
-unsigned long modeChangeStart = 0; // when selectedMode last changed
 
-enum ChillerState {
-  STATE_IDLE,
-  STATE_PRECHARGE,
-  STATE_RUN,
-  STATE_FAULT
+enum Test : uint8_t {
+  TEST_NONE, TEST_PUMP, TEST_FAN, TEST_COMPRESSOR, TEST_CHARGE,
+  TEST_BUZZER, TEST_LIGHTS, TEST_5V, TEST_COUNT
 };
-ChillerState state = STATE_IDLE;
 
-bool compressorRequested = false;  // demand flag only, NEVER write the pin from here
-bool pumpRequested = false;        // demand flag only, NEVER write the pin from here
-
-// Compressor start sequence, owned entirely by updateCompressorInterlock().
-// This is the authoritative state of the capacitor/contacts - ChillerState
-// above is only a display/LED view derived from it by runStateMachine().
-enum CapSeq {
-  CAP_SEQ_WAIT_DISCHARGE,  // not armed: contacts open, no charging. Needs to
-                           // see the capacitor at/below CAP_DISCHARGED_ADC_MAX.
-  CAP_SEQ_CHARGING,        // armed and requested: charging, contacts still open
-  CAP_SEQ_RUNNING          // contacts closed
+struct TestInfo {
+  const char *name;
+  unsigned long durationMs;
+  bool needsTimer;
 };
-CapSeq capSeq = CAP_SEQ_WAIT_DISCHARGE;
-
-bool compressorRunning = false;  // true only while the compressor output is HIGH
-bool compressorFault = false;    // latched precharge timeout; blocks all starts
-// Why the latch is set, so the web UI can say what actually went wrong instead
-// of a bare "FAULT". Cleared when the latch clears.
-const char *faultReason = "";
-bool faultResetArmed = false;    // demand-removal hold for clearing the fault
-unsigned long faultResetStart = 0;
-unsigned long capChargeStart = 0; // when the charge output was asserted
-unsigned long compressorRunStart = 0; // when the contacts closed
-// When demand was last removed from a running compressor. 0 means "no stop
-// pending". Demand returning clears it, which is how a brief OFF-then-ON
-// resumes the same run instead of starting a new one.
-unsigned long compressorStopRequestedAt = 0;
-
-// Capacitor discharge timing. Measures how long the capacitor has been sitting
-// below CAP_CHARGED_ADC_MIN - i.e. bleeding down since it last read charged.
-// Purely a health indicator for the discharge path: a capacitor that never
-// bleeds down points at a failed bleeder, and would block the next start.
-unsigned long capDischargeStart = 0;
-unsigned long lastCapDischargeMs = 0; // duration of the most completed discharge
-
-// Pump stall, from the 12V rail current exceeding PUMP_STALL_ADC_MAX. Cuts the
-// 12V enable immediately and keeps the pump cut until the rail has been clean
-// for PUMP_STALL_RETRY_MS. Separate from compressorFault on purpose: the stall
-// says nothing about the capacitor interlock, so it must not be able to latch
-// the chiller off, and the chiller interlock must not be able to clear it.
-bool pumpStalled = false;
-unsigned long pumpStallStart = 0;   // last overcurrent sample; drives the retry hold
-
-// Fan not turning, from the 12V rail current sitting below FAN_RUN_ADC_MIN
-// while the compressor runs. INERT while FAN_RUN_ADC_MIN is 0 - a reading can
-// never be below 0, so the check cannot fire until a real floor is measured.
-// Reported for visibility only; it drives no output.
-bool fanStalled = false;
-bool capDischargeTiming = false;
-
-// Buzzer tone state. The tone is started/stopped on transitions only, so
-// updateBuzzerOutput() costs a boolean compare per loop when idle.
-bool buzzerToneActive = false;
-
-// Switch debounce state, one entry per position. Reads raw from the pin but
-// only publishes switchNState once the raw value has been stable for
-// SWITCH_DEBOUNCE_MS. Used for the mode switch positions AND for the external
-// mechanical timer's enable contact, which is debounced the same way.
-struct DebouncedInput {
-  bool stable = false;            // last accepted value
-  bool candidate = false;         // value currently being confirmed
-  unsigned long candidateSince = 0;
+// Every test switches itself off, so a closed browser cannot leave one running.
+const TestInfo TESTS[TEST_COUNT] = {
+  { "",           0,     false },
+  { "pump",       10000, true  },
+  { "fan",        10000, false },
+  { "compressor", 60000, true  },  // includes the time spent charging
+  { "charge",     30000, true  },
+  { "buzzer",     2000,  false },
+  { "lights",     5000,  false },
+  { "5v",         5000,  false },
 };
-DebouncedInput switchDebounce[4];
-DebouncedInput systemEnableDebounce;
-const uint8_t SWITCH_COUNT = 4;
 
-// Switch position states, updated each loop by readSwitchInputs()
-bool switch1State = false;
-bool switch2State = false;
-bool switch3State = false;
-bool switch4State = false;
+struct Debounced {
+  uint8_t stable = 0;
+  uint8_t candidate = 0;
+  unsigned long since = 0;
+};
 
-// SYSTEM ENABLE - the external mechanical timer's contact, ACTIVE LOW.
-// High = timer's contact open = timer idle, which is the resting state. The
-// timer pulls the pin LOW while its contact is closed, i.e. while the timer is
-// running, and that is the only thing that permits any output to start.
-//
-// systemEnableState is the debounced pin reading. The restart window is a
-// SEPARATE, explicitly boolean flag rather than a millis() sentinel, so an
-// expiry is unambiguous and cannot collide with a real timestamp. See
-// updateSystemEnable() and applyMode().
-bool systemEnableState = false;
-bool systemEnableWindowOpen = false;
-unsigned long systemEnableWindowStart = 0;
+enum WifiPhase : uint8_t { WIFI_WAITING, WIFI_CONNECTING, WIFI_UP };
 
-// True only on the loops where a mode switch position was actually accepted as
-// new, so the click and the enable-hold re-arm fire once per movement instead of
-// once per loop. Set by readSwitchInputs().
-bool switchMovedThisLoop = false;
-uint8_t lastSwitchMask = 0;
+// ================================ STATE ==================================
+// Settings, saved in flash
+int capLow    = DEFAULT_CAP_LOW;     // at or below: discharged, a start may begin
+int capHigh   = DEFAULT_CAP_HIGH;    // at or above: charged, the contacts may close
+int pumpLimit = DEFAULT_PUMP_LIMIT;  // rail reading that cuts the pump, 0 = off until reboot
+int buzzerHz  = 2000;
+String wifiSsid, wifiPass;
 
-// Manual test overrides, settable from the web UI (see /test/* handlers).
-bool testFanOverride       = false;
-bool testFanOverrideActive = false;
-bool testBuzzerOverride       = false;
-bool testBuzzerOverrideActive = false;
-bool testCompressorDemandOverride       = false; // still gated by ADC safety
-bool testCompressorDemandOverrideActive = false;
+// Inputs
+Debounced switchInput, timerInput;
+bool switchMoved = false;            // true for one loop
+bool switchFault = false;            // more than one position active
+bool timerOn = false;
+bool graceActive = false;
+unsigned long graceStart = 0;
+int capAdc = 0;
+int railAdc = 0;
+int railPeak = 0;
 
+// Mode
+Mode selectedMode = MODE_OFF;        // where the switch is
+Mode currentMode = MODE_OFF;         // what is in effect
+unsigned long selectedAt = 0;
+bool wantPump = false;
+bool wantCompressor = false;
+
+// Outputs
+bool pumpOn = false;
+bool fanOn = false;
+bool compressorOn = false;
+bool charging = false;               // charge output is on
+bool toneOn = false;
+bool ledOn = false;
+
+// Compressor
+CompressorPhase compPhase = COMP_IDLE;
+unsigned long chargeStart = 0;
+unsigned long runStart = 0;
+bool stopping = false;               // demand gone, contacts held for the off-delay
+unsigned long stopStart = 0;
+bool draining = false;               // wanted, but waiting for the capacitor to drain
+unsigned long drainStart = 0;
+
+// Compressor fault: latched until cleared on purpose
+bool fault = false;
+bool faultClearRequested = false;
+unsigned long faultAt = 0;
+char faultText[96] = "";             // kept after clearing, so the page can still show it
+
+// Pump overcurrent
+bool pumpTripped = false;
+unsigned long pumpTripAt = 0;        // last overcurrent sample
+int pumpTripAdc = 0;                 // reading that caused the last trip
+unsigned int pumpTripCount = 0;
+
+// Output test
+Test activeTest = TEST_NONE;
+unsigned long testStart = 0;
+
+// Beeps
+unsigned long beepStart = 0;
+unsigned long beepMs = 0;
+uint8_t beepCount = 0;
+
+// Network
 Preferences prefs;
 WebServer server(80);
 DNSServer dnsServer;
+WifiPhase wifiPhase = WIFI_WAITING;
 bool apMode = false;
+bool otaReady = false;
+bool wifiReconnectRequested = false;
+unsigned long wifiAttemptAt = 0;
 
-String cfgSsid;
-String cfgPass;
-
-// ------------------------------ forward decl -----------------------------
-int  readADC(uint8_t pin);
-int  readCapacitorADC();
-int  read12VCurrentADC();
-bool is12VOvercurrent();
-bool isFanDrawingCurrent();
-void updateCompressorInterlock(bool wantCompressor);
-void update12VEnable(bool pumpDemandNow);
-unsigned long pumpStalledRetryMs();
-void runStateMachine();
-void readSwitchInputs();
-bool readSwitchActive(int pin);
-void setupSwitchPin(int pin);
-void updateDebounced(DebouncedInput &d, bool raw);
-bool readSystemEnableActive();
-void updateSystemEnable();
-bool systemAllowsRun();
-unsigned long systemEnableHoldRemaining();
-bool anyLoadActive();
-void buzzOnce(unsigned long durationMs, bool isModeStart);
-bool buzzRunning();
-ChillerMode getSwitchMode();
-void updateModeSelection(ChillerMode selected);
-void applyMode();
-void updateStatusLeds();
-void serviceWifi();
-void startWifiAttempt();
-void startCaptivePortal();
-void leaveCaptivePortal();
-void registerStatusRoutes();
-void onWifiConnected();
-void handleRoot();
-void handleNotFound();
-void handleSave();
-void handleStatusJson();
-void handleTestFan();
-void handleTestBuzzer();
-void handleTestCompressor();
-void handleSetThresholds();
-void handleSetCurrentLimit();
-void handleSetBuzzer();
-void setupOTA();
-void loadSettings();
-void saveThresholds();
-void saveBuzzerFrequency();
-void saveSettings(const String &ssid, const String &pass);
-void updateBuzzerOutput();
-void updateFanOutput();
-const char* stateName();
-const char* modeName();
-const char* selectedModeName();
-const char* capSeqName();
-String pinLevel(int pin);
-
+// ================================ SETUP ==================================
 void setup() {
-  DBG_BEGIN(115200);
+  Serial.begin(115200);
 
-  // ---- GPIO defaults: ALL outputs LOW at boot, except 5V enable = HIGH ----
-  // The charge output must be LOW at boot: the capacitor starts discharged
-  // and must not be energized until the interlock routine decides to.
-  //
-  // Every output level is written BEFORE the pin is switched to OUTPUT, so the
-  // pin never drives an unintended level during the mode change. Order matters:
-  // do not collapse these back into "pinMode() then digitalWrite()".
-  digitalWrite(PIN_FAN, LOW);        pinMode(PIN_FAN, OUTPUT);
-  digitalWrite(PIN_BUZZER, LOW);     pinMode(PIN_BUZZER, OUTPUT);
-  digitalWrite(PIN_LED, LOW);        pinMode(PIN_LED, OUTPUT);
-  digitalWrite(PIN_12V_EN, LOW);     pinMode(PIN_12V_EN, OUTPUT);   // 12V rail off at boot
-  digitalWrite(PIN_COMPRESSOR, LOW); pinMode(PIN_COMPRESSOR, OUTPUT);
-  digitalWrite(PIN_CAP_CHARGE, LOW); pinMode(PIN_CAP_CHARGE, OUTPUT); // no charging at boot
-  // GPIO9 is an ESP32-C3 strapping pin: it must be HIGH for SPI boot, and LOW
-  // forces UART download mode. It is parked HIGH (still set before enabling the
-  // output) and must never be moved to LOW here.
-  digitalWrite(PIN_5V_EN, HIGH);     pinMode(PIN_5V_EN, OUTPUT);
-  pinMode(PIN_CAP_SENSE, INPUT);   // analog: capacitor voltage sense
-  pinMode(PIN_ADC_12V, INPUT);     // analog: 12V current sense
-  // SYSTEM ENABLE, from the external mechanical timer on GPIO4 - ACTIVE LOW.
-  // The timer's enable contact is normally open and idles the pin HIGH; the
-  // timer pulls it LOW for as long as it is running. Same arrangement as the
-  // mode switch positions below: an internal pull-up, and "enabled" means the
-  // pin is shorted to GND.
-  //
-  // The pull-up matters here more than anywhere else. With the timer not
-  // connected, or wound down, the pin floats HIGH = not enabled, and nothing
-  // runs in any mode. There is no wiring arrangement of this input that lets
-  // the machine start itself by accident.
-  pinMode(PIN_SYSTEM_ENABLE, INPUT_PULLUP);
-
-  // Mode-select switch inputs - ACTIVE LOW: the switch shorts the pin to GND
-  // to close its position, internal pull-up holds it HIGH when open. Positions
-  // with no pin assigned (PIN_SWITCH_1) are skipped.
-  setupSwitchPin(PIN_SWITCH_1);
-  setupSwitchPin(PIN_SWITCH_2);
-  setupSwitchPin(PIN_SWITCH_3);
-  setupSwitchPin(PIN_SWITCH_4);
-
-  analogReadResolution(12); // 0-4095
-
-  // Contacts open, no charge, fault clear - the safe resting state. The cap
-  // sequence only leaves WAIT_DISCHARGE after seeing a discharged capacitor.
-  capSeq = CAP_SEQ_WAIT_DISCHARGE;
-  compressorRunning = false;
-  compressorFault = false;
-
-  // Attached after DBG_BEGIN() so the LEDs win GPIO21 if Serial is on UART0.
-  if (!ledcAttachChannel(PIN_LED, LED_PWM_FREQ_HZ, LED_PWM_BITS, LED_PWM_CHANNEL)) {
-    DBG_PRINTLN("[LED] PWM attach failed");
+  // Levels are written before the pins become outputs, so nothing glitches on.
+  const int offAtBoot[] = { PIN_CAP_CHARGE, PIN_COMPRESSOR, PIN_PUMP, PIN_FAN, PIN_BUZZER, PIN_LED };
+  for (int pin : offAtBoot) {
+    digitalWrite(pin, LOW);
+    pinMode(pin, OUTPUT);
   }
-  ledcWrite(PIN_LED, 0); // off at boot
+  digitalWrite(PIN_5V, HIGH);
+  pinMode(PIN_5V, OUTPUT);
 
-  // Report the system enable level immediately, before anything can act on it.
-  // This is the single most useful line for confirming the polarity is right: if
-  // the enable is NOT connected and this reads "ENABLED", the pin is being pulled
-  // low by something on the board, or the active level is the wrong way round.
-  // Nothing can start on a false reading here, because the interlock still waits
-  // for a discharged capacitor - but it is worth catching at boot rather than
-  // inferring it later from a load that came on.
-  DBG_PRINTF("[ENABLE] GPIO%d raw=%s -> %s (active LOW: contact closed = enabled)\n",
-             PIN_SYSTEM_ENABLE,
-             digitalRead(PIN_SYSTEM_ENABLE) == LOW ? "LOW " : "HIGH",
-             readSystemEnableActive() ? "ENABLED" : "disabled");
+  pinMode(PIN_CAP_SENSE, INPUT);
+  pinMode(PIN_RAIL_SENSE, INPUT);
+  // Active low with pull-ups: an unconnected timer or switch reads as off.
+  pinMode(PIN_TIMER, INPUT_PULLUP);
+  pinMode(PIN_SWITCH_2, INPUT_PULLUP);
+  pinMode(PIN_SWITCH_3, INPUT_PULLUP);
+  pinMode(PIN_SWITCH_4, INPUT_PULLUP);
+  analogReadResolution(12);
+
+  if (!ledcAttachChannel(PIN_LED, 5000, 8, LED_PWM_CHANNEL)) DBG("[LED] PWM attach failed\n");
+  ledcWrite(PIN_LED, 0);
 
   loadSettings();
-
-  // Non-blocking first attempt - serviceWifi() in loop() drives it to
-  // completion, so setup() never waits on the network and never delays the
-  // interlock coming up.
-  startWifiAttempt();
+  startWifi();
+  registerRoutes();
 }
 
+// ================================= LOOP ==================================
+// Nothing in here may wait: this loop is what enforces the lockouts.
 void loop() {
-  // ---- read inputs first ----
-  readSwitchInputs();
-  // The external mechanical timer's contact, and the restart window it opens
-  // when that contact drops. Read before applyMode() so the demand flags below
-  // already reflect it.
-  updateSystemEnable();
-  // A newly selected position is held back for MODE_SWITCH_DELAY_MS before it
-  // becomes the mode in effect, so it gates the demand flags below as well as
-  // the status LEDs.
-  updateModeSelection(getSwitchMode());
-  applyMode(); // sets compressorRequested / pumpRequested from mode + enable + overrides
+  readInputs();
+  updateTimerGrace();
+  updateMode();
+  updateTest();
+  updateDemand();
 
-  // ---- fault latch / display state, derived from the interlock ----
-  runStateMachine();
+  updateFaultReset();
+  updateCompressor();
+  updateFan();
+  updatePump();
+  digitalWrite(PIN_5V, activeTest == TEST_5V ? LOW : HIGH);
 
-  // ---- sample the 12V sense ONCE, before either consumer below ----
-  // Both the interlock's fan check and the pump's stall cut read the single
-  // value set here, and the peak hold and web UI report that same number. This
-  // must stay ahead of updateCompressorInterlock(), or the fan check would
-  // compare against the PREVIOUS loop's sample.
-  sampleCurrentAdc();
+  updateBuzzer();
+  updateLights();
 
-  // ---- SAFETY CRITICAL PATH: runs every loop iteration, never blocked ----
-  // Sole owner of the charge output and the compressor output.
-  updateCompressorInterlock(compressorRequested);
-
-  // ---- 12V enable: pump only, with anti-short-cycle hold and stall cut ----
-  // compressorRunning is deliberately NOT passed in. This pin gates the pump;
-  // the compressor runs off its own interlocked contacts.
-  update12VEnable(pumpRequested);
-
-  // ---- condenser fan: follows the compressor contacts ----
-  // Immediately after the interlock, so the fan is commanded from the same
-  // compressorRunning flag the interlock has just settled this loop.
-  updateFanOutput();
-
-  // ---- manual test output for the buzzer (non-safety-critical) ----
-  updateBuzzerOutput();
-
-  // ---- status LEDs ----
-  updateStatusLeds();
-
-  // ---- network maintenance (non-blocking, no delay() in loop) ----
-  // Connect/retry runs in ALL modes, including while the AP is up. The old code
-  // only retried when apMode was false, so a device that dropped onto the
-  // captive portal retried nothing and stayed there until it was power cycled.
   serviceWifi();
-
-  if (apMode) {
-    dnsServer.processNextRequest();
-  } else {
-    if (wifiPhase == WIFI_PHASE_CONNECTED) ArduinoOTA.handle();
-  }
+  if (apMode) dnsServer.processNextRequest();
+  else if (wifiPhase == WIFI_UP) ArduinoOTA.handle();
   server.handleClient();
 }
 
-// =========================================================================
-// ANALOG INPUTS - averaged reads of the two sense lines
-// =========================================================================
-int readADC(uint8_t pin) {
+// ================================ INPUTS =================================
+int readAdc(int pin) {
   long sum = 0;
-  for (uint8_t i = 0; i < ADC_SAMPLE_COUNT; i++) {
-    sum += analogRead(pin);
-  }
-  return (int)(sum / ADC_SAMPLE_COUNT);
+  for (int i = 0; i < 8; i++) sum += analogRead(pin);
+  return sum / 8;
 }
 
-int readCapacitorADC() {
-  return readADC(PIN_CAP_SENSE);
-}
-
-int read12VCurrentADC() {
-  return readADC(PIN_ADC_12V);
-}
-
-// ---- calibration capture ---------------------------------------------------
-// Peak hold on the 12V sense, retained until explicitly reset. A pump stall is a
-// FAST event: the averaged sample may only cross the threshold for a handful of
-// loops, so the number that actually tripped it is gone by the time anyone opens
-// the web page. Holding the min and max lets the transient be characterised
-// afterwards, which is what makes the sense line calibratable at all.
-int  calCurrentAdcMin   = ADC_FULL_SCALE;
-int  calCurrentAdcMax   = 0;
-bool calCurrentAdcSeen   = false;
-
-void resetCurrentAdcCapture() {
-  calCurrentAdcMin = ADC_FULL_SCALE;
-  calCurrentAdcMax = 0;
-  calCurrentAdcSeen = false;
-}
-
-// The 12V sense is sampled ONCE per loop and the result shared, so the value the
-// protection compares against, the value the peak hold records and the value the
-// UI reports are all the same sample. Sampling it more than once could show a
-// number on the page that is not the one that tripped.
-int currentAdcValue = 0;
-
-void sampleCurrentAdc() {
-  currentAdcValue = read12VCurrentADC();
-  if (!calCurrentAdcSeen) {
-    calCurrentAdcMin = currentAdcValue;
-    calCurrentAdcMax = currentAdcValue;
-    calCurrentAdcSeen = true;
-    return;
-  }
-  if (currentAdcValue < calCurrentAdcMin) calCurrentAdcMin = currentAdcValue;
-  if (currentAdcValue > calCurrentAdcMax) calCurrentAdcMax = currentAdcValue;
-}
-
-// Overcurrent gate on the 12V sense line. Higher reading == more current.
-// True when the 12V rail is drawing more than the pump stall ceiling - i.e. the
-// pump is jammed or shorted. This is a PUMP fault and it gates the PUMP only. It
-// says nothing about the compressor, which is interlocked by its capacitor, so it
-// must never gate the compressor contacts either way.
-// A ceiling of 0 DISABLES the check, so the pump cannot be cut while the sense
-// line is being calibrated. 0 is never persisted (see handleSetCurrentLimit), so
-// a reboot always comes back with the protection armed.
-bool is12VOvercurrent() {
-  if (PUMP_STALL_ADC_MAX <= 0) return false; // disabled by deliberate choice
-  bool over = (currentAdcValue > PUMP_STALL_ADC_MAX);
-
-  static unsigned long lastPrint = 0;
-  if (over || millis() - lastPrint >= DEBUG_PRINT_INTERVAL_MS) {
-    DBG_PRINTF("[CURRENT] adc=%d stallMax=%d overcurrent=%d\n",
-               currentAdcValue, PUMP_STALL_ADC_MAX, over ? 1 : 0);
-    lastPrint = millis();
-  }
-  return over;
-}
-
-// True when the rail current is at or above the fan floor, i.e. the fan is
-// pulling current and so is turning. A floor of 0 DISABLES the check, so the
-// line becomes a pure readout while the floor is being measured. Deliberately
-// returns a bool rather than comparing inline at the call site, so the disabled
-// case is one obvious place to look.
-bool isFanDrawingCurrent() {
-  if (FAN_RUN_ADC_MIN <= 0) return true; // disabled until measured
-  return currentAdcValue >= FAN_RUN_ADC_MIN;
-}
-
-// =========================================================================
-// CAPACITOR INTERLOCK - the ONLY function that may write PIN_CAP_CHARGE or
-// PIN_COMPRESSOR. Do not add a digitalWrite() on either pin anywhere else, and
-// do not add a path that reaches the compressor without coming through here.
-//
-// Hysteretic on two thresholds of the capacitor sense, so a start can never
-// land on a charged capacitor and a restart can never skip the discharge:
-//
-//   WAIT_DISCHARGE -> contacts open, no charging. Re-arm only once the
-//                     capacitor is seen at/below CAP_DISCHARGED_ADC_MAX, and
-//                     only if the compressor is actually being requested. A
-//                     stuck-high or floating sense line can therefore never
-//                     arm a start.
-//   CHARGING       -> armed and requested: charge output HIGH, contacts still
-//                     open. Nothing closes until the capacitor is seen at/above
-//                     CAP_CHARGED_ADC_MIN. That is the ONLY condition.
-//   RUNNING        -> contacts closed, charge output held HIGH.
-//   Any stop       -> contacts open, charging stops, and the next start must
-//                     re-arm from a discharged capacitor.
-//   Minimum run    -> once the contacts close they stay closed for at least
-//                     COMPRESSOR_MIN_RUN_MS, and for a further
-//                     COMPRESSOR_OFF_DELAY_MS after demand is removed. Demand
-//                     returning inside that second window clears the pending
-//                     stop, so the compressor resumes the SAME run: no stop, no
-//                     discharge, no re-charge. Note that the 12V current sense is
-//                     NOT consulted here: it measures the rail (fan + pump), and
-//                     a rail overcurrent is a pump fault handled by
-//                     update12VEnable(), which cuts the pump and deliberately
-//                     leaves a running chiller alone.
-//   Contacts not closed within PRECHARGE_TIMEOUT_MS of charging starting ->
-//                     latched fault. This bounds the whole charging phase, not
-//                     just the "not charged yet" part, so the charge output
-//                     can never be left energized indefinitely. The contacts
-//                     are never closed on an unproven capacitor.
-// =========================================================================
-void updateCompressorInterlock(bool wantCompressor) {
-  int cap = readCapacitorADC();
-
-  // =========================================================================
-  // THE ONLY TWO DECISIONS IN THIS FUNCTION
-  // =========================================================================
-  // Every path below sets these two booleans and touches no pin directly. The
-  // outputs are written ONCE, unconditionally, at the bottom of this function,
-  // from these two values. That is what makes the invariant infallible rather
-  // than merely intended: there is a single write site that always runs, so no
-  // branch, no early return, and no future edit can leave a pin stale. The
-  // previous version called digitalWrite() from inside a dozen branches,
-  // including an early return on the fault path, so "charge pin off whenever
-  // the compressor is not running" was a rule each branch had to remember.
-  //
-  //   closeContacts -> compressor output. True only when the capacitor has
-  //                    been proven charged.
-  //   chargeCap     -> capacitor charge output. True only while the capacitor
-  //                    is wanted charged: precharging, or running.
-  //
-  // The invariant: the capacitor is charged exactly while the compressor is
-  // running or being precharged, and is released to discharge at every other
-  // moment - idle, off, demand withheld, stop pending, latched fault, all of it.
-  bool closeContacts = false;
-  bool chargeCap     = false;
-
-  if (compressorFault) {
-    // Latched fault. Both booleans stay false, so both outputs go to their
-    // released state regardless of demand, until runStateMachine() clears it.
-    capSeq = CAP_SEQ_WAIT_DISCHARGE;
-    compressorStopRequestedAt = 0;
-    fanStalled = false;
-  } else {
-    switch (capSeq) {
-      case CAP_SEQ_WAIT_DISCHARGE:
-        // Re-arm only once the capacitor has actually been SEEN discharged AND
-        // the compressor is being requested. Merely requesting a run is not
-        // enough - this single test is what stops the contacts closing on a
-        // charged capacitor, so it is never bypassed, moved or reordered.
-        if (wantCompressor && (cap <= CAP_DISCHARGED_ADC_MAX)) {
-          capSeq = CAP_SEQ_CHARGING;
-          capChargeStart = millis();
-        }
-        break;
-
-      case CAP_SEQ_CHARGING:
-        // Contacts stay open for the whole charge, no matter how long it takes.
-        if (!wantCompressor) {
-          // Demand went away mid-charge. Release the capacitor immediately
-          // rather than leaving the charge output high until the next loop.
-          capSeq = CAP_SEQ_WAIT_DISCHARGE;
-          break;
-        }
-
-        // Bound the entire charging phase, not just the "not charged yet" part,
-        // so the charge output can never be left energised indefinitely if the
-        // capacitor will not charge. Latch a fault instead of sitting here.
-        //
-        // Checked BEFORE chargeCap is set, so the charge output is never
-        // energised on the iteration that gives up.
-        if (millis() - capChargeStart >= PRECHARGE_TIMEOUT_MS) {
-          capSeq = CAP_SEQ_WAIT_DISCHARGE;
-          compressorFault = true;
-          faultReason = "capacitor did not charge";
-          DBG_PRINTF("[FAULT] capacitor did not charge in %lums: cap=%d (need >=%d)\n",
-                     (unsigned long)PRECHARGE_TIMEOUT_MS, cap, CAP_CHARGED_ADC_MIN);
-          break;
-        }
-
-        chargeCap = true;
-
-        // Capacitor proven charged - the ONLY condition for closing the
-        // contacts. The 12V rail current is deliberately not consulted: the
-        // rail belongs to the fan and the pump, and a pump fault is handled by
-        // update12VEnable(), which cuts the pump. Gating the compressor on it
-        // would mean a stalled pump could stop the chiller, and a healthy quiet
-        // rail could stop it too.
-        if (cap >= CAP_CHARGED_ADC_MIN) {
-          capSeq = CAP_SEQ_RUNNING;
-          compressorRunStart = millis();
-          closeContacts = true;
-        }
-        break;
-
-      case CAP_SEQ_RUNNING: {
-        // The compressor's only safety trip is its own minimum run time, checked
-        // below. There is deliberately NO 12V overcurrent trip here: the current
-        // sense measures the rail, which is the fan and the pump, so an
-        // overcurrent is a pump fault and belongs to update12VEnable(), which
-        // cuts the pump and leaves the chiller running.
-        //
-        // What replaced it is a report-only fan check. A seized fan on a
-        // running compressor will overheat it, so the floor is sampled every
-        // loop while the contacts are closed - but FAN_RUN_ADC_MIN is 0, which
-        // no reading can fall below, so this cannot fire until the floor has
-        // been measured against a real fan.
-        fanStalled = !isFanDrawingCurrent();
-
-        // Demand still present: stay closed. This must be checked before the
-        // stop-hold logic below - previously, wantCompressor==true zeroed
-        // compressorStopRequestedAt and then fell through into the "normal
-        // stop" code every single loop, so the compressor could never stay
-        // running for more than one iteration. Clear the stop-pending marker
-        // and keep the capacitor topped up for the life of the run.
-        if (wantCompressor) {
-          compressorStopRequestedAt = 0;
-          chargeCap = true;
-          closeContacts = true;
-          break;
-        }
-
-        // Demand has been removed. Stamp when the stop was first requested (if
-        // not already stamped), so an OFF-then-ON inside the off-delay window
-        // can clear this and resume the same run instead of opening the
-        // contacts and starting over.
-        if (compressorStopRequestedAt == 0) {
-          compressorStopRequestedAt = millis();
-        }
-
-        bool minRunElapsed  = (millis() - compressorRunStart) >= COMPRESSOR_MIN_RUN_MS;
-        bool offDelayElapsed = (millis() - compressorStopRequestedAt) >= COMPRESSOR_OFF_DELAY_MS;
-
-        if (!(minRunElapsed && offDelayElapsed)) {
-          // Either the minimum run time hasn't been met yet, or the off-delay
-          // is still running. Stay closed and keep the capacitor charged, so a
-          // brief demand dip or an OFF-then-ON can't short-cycle the compressor.
-          chargeCap = true;
-          closeContacts = true;
-          break;
-        }
-
-        // Both holds satisfied - normal stop. Contacts open, capacitor released,
-        // and the next start must re-arm from a discharged capacitor.
-        capSeq = CAP_SEQ_WAIT_DISCHARGE;
-        compressorStopRequestedAt = 0;
-        DBG_PRINTLN("[COMPRESSOR] min run + off delay elapsed, contacts opened");
-        break;
-      }
-    }
-  }
-
-  // =========================================================================
-  // DISCHARGE TIMING AND WATCHDOG
-  // =========================================================================
-  // One timer serves both the UI readout and the fault, and it completes only
-  // when the capacitor is actually SEEN at or below the discharged threshold.
-  //
-  // The previous version timed charged -> below-CHARGED-threshold -> charged
-  // again, which measures a noise dip rather than a discharge. It could report
-  // "last took 0.1s" for a single glitch while the capacitor was in fact sitting
-  // charged on the pin, and it could report "not discharging" while the
-  // capacitor was mid-discharge. It cannot answer the only question that
-  // matters here: did the capacitor actually bleed down?
-  if (!compressorFault) {
-    if (!chargeCap && (cap > CAP_DISCHARGED_ADC_MAX)) {
-      if (!capDischargeTiming) {
-        capDischargeTiming = true;
-        capDischargeStart = millis();
-      } else if (millis() - capDischargeStart >= CAP_DISCHARGE_TIMEOUT_MS) {
-        // Released, given CAP_DISCHARGE_TIMEOUT_MS, and still above the
-        // threshold. Latch a clearable fault rather than sitting in
-        // WAIT_DISCHARGE for ever, which would leave the compressor unable to
-        // start again with nothing to indicate why.
-        compressorFault = true;
-        faultReason = "capacitor will not discharge";
-        capDischargeTiming = false; // so a cleared latch re-times cleanly
-        DBG_PRINTF("[FAULT] capacitor still at %d counts (need <=%d) %lums after the charge output was released\n",
-                   cap, CAP_DISCHARGED_ADC_MAX, (unsigned long)CAP_DISCHARGE_TIMEOUT_MS);
-      }
-    } else if (capDischargeTiming && (cap <= CAP_DISCHARGED_ADC_MAX)) {
-      capDischargeTiming = false;
-      lastCapDischargeMs = millis() - capDischargeStart;
-    } else if (chargeCap) {
-      capDischargeTiming = false; // charging, so by definition not discharging
-    }
-  }
-  // While the latch is set the timer is left frozen, so the latch can be cleared
-  // by runStateMachine() instead of being instantly re-latched here.
-
-  // =========================================================================
-  // SINGLE UNCONDITIONAL WRITE
-  // =========================================================================
-  // Contacts first, then the charge output, from the same two booleans that
-  // every path above had to set. A charged capacitor is therefore only ever
-  // possible alongside a closed contact, and a released capacitor is possible
-  // on every other path by construction rather than by remembering.
-  digitalWrite(PIN_COMPRESSOR, closeContacts ? HIGH : LOW);
-  digitalWrite(PIN_CAP_CHARGE,  chargeCap     ? HIGH : LOW);
-  compressorRunning = closeContacts;
-
-  // The fan floor is only meaningful while the contacts are closed, so clear it
-  // on every other path rather than letting a stale true from the last run sit
-  // on the web UI with the compressor stopped.
-  if (capSeq != CAP_SEQ_RUNNING) fanStalled = false;
-}
-
-// =========================================================================
-// CONDENSER FAN - commanded ON whenever the compressor contacts are closed
-// =========================================================================
-// The fan is neither a convenience output nor a mode-driven one. A refrigeration
-// compressor running without condenser airflow will overheat and fail, so the fan
-// follows the CONTACTS - not the mode, not the demand, and not the 12V enable.
-// Whenever the interlock has the compressor output closed, the fan is on.
-//
-// Single runtime writer of PIN_FAN, called once per loop immediately after
-// updateCompressorInterlock(). The ordering is deliberate: the interlock settles
-// compressorRunning first, and the fan is then commanded from that same settled
-// value, so there is no window in which the contacts are closed and the fan is
-// still off. Both outputs are written from the same flag in adjacent statements.
-//
-// A manual fan test may turn the fan ON with the compressor stopped, which is
-// useful on the bench, but it CANNOT turn the fan OFF while the compressor is
-// running. testFanOverride is ORed UNDER compressorRunning rather than over it,
-// so the override cannot create the exact hazard the interlock exists to prevent.
-// "auto" hands the fan back to the compressor.
-//
-// Note the fan stall check (isFanDrawingCurrent) is only meaningful once this has
-// been commanding the fan: it confirms current is actually being drawn, which
-// proves the fan is spinning rather than just being told to.
-void updateFanOutput() {
-  bool commanded = compressorRunning || (testFanOverrideActive && testFanOverride);
-  digitalWrite(PIN_FAN, commanded ? HIGH : LOW);
-}
-
-// =========================================================================
-// BUZZER OUTPUT - pulsed, never static DC
-// The buzzer element is driven as a square wave at buzzerFrequency. Holding a
-// buzzer at a steady DC level produces no sound from a piezo element and will
-// cook a magnetic one, so it must be pulsed. tone() is LEDC-backed and
-// non-blocking, so the pulsing costs nothing on the safety-critical path -
-// tone()/noTone() are only called on an actual on/off transition, never per
-// loop.
-//
-// Two one-shot feedback sounds ride on top of the manual test override:
-// BUZZER_POSITION_CLICK_MS when a switch position is accepted, and
-// BUZZER_MODE_START_MS when the mode actually takes effect. Each is armed as a
-// start time plus a duration, so the loop only ever compares millis() against a
-// deadline - nothing waits, and a buzz left unfinished by a new event is simply
-// cut off or superseded by the next one.
-unsigned long buzzStartAt = 0;
-unsigned long buzzDurationMs = 0;
-bool buzzActive = false;
-bool buzzIsModeStart = false; // a start buzz outranks a click
-
-// Arm a one-shot buzz. A click will not interrupt a start buzz already playing -
-// the longer, more meaningful sound finishes, rather than being chopped into a
-// stutter by switch contact noise.
-void buzzOnce(unsigned long durationMs, bool isModeStart) {
-  if (buzzActive && buzzIsModeStart && !isModeStart) return;
-  buzzActive = true;
-  buzzIsModeStart = isModeStart;
-  buzzStartAt = millis();
-  buzzDurationMs = durationMs;
-}
-
-bool buzzRunning() {
-  return buzzActive && (millis() - buzzStartAt) < buzzDurationMs;
-}
-
-void updateBuzzerOutput() {
-  if (!buzzRunning()) buzzActive = false;
-  bool wantTone = (testBuzzerOverrideActive && testBuzzerOverride) || buzzRunning();
-
-  if (wantTone) {
-    if (!buzzerToneActive) {
-      tone(PIN_BUZZER, buzzerFrequency);
-      buzzerToneActive = true;
-    }
-  } else {
-    if (buzzerToneActive) {
-      noTone(PIN_BUZZER);
-      buzzerToneActive = false;
-    }
-    // noTone() leaves the pin as an output, so make sure it is parked LOW
-    // rather than left floating once the tone stops.
-    if (!buzzerToneActive) digitalWrite(PIN_BUZZER, LOW);
-  }
-}
-
-// =========================================================================
-// 12V ENABLE OUTPUT - PUMP ONLY, anti-short-cycle, stall cut.
-//
-// Single writer of PIN_12V_EN.
-//
-// This pin gates the PUMP and nothing else. It is NOT the 12V rail for the
-// whole machine, and the compressor is not fed through it - the compressor has
-// its own interlocked contacts on PIN_COMPRESSOR. So an earlier version of this
-// function ORed compressorIsRunning in "so the rail is never cut out from under
-// a closed contact"; that was wrong, and it had two bad consequences. It kept
-// the pump powered whenever the chiller ran, and - much worse - it meant there
-// was no way to cut an overcurrenting pump without also killing a running
-// chiller. The OR is gone.
-//
-// Because the pin is pump-only, a pump stall can now be handled properly and
-// locally: cut the pump on the very first overcurrent sample, keep it cut until
-// the rail has been clean for PUMP_STALL_RETRY_MS, and leave the compressor
-// untouched throughout.
-// =========================================================================
-unsigned long pumpOffTimerStart = 0;
-bool pumpOffTimerActive = false;
-
-// How much longer the pump stays cut. 0 when not stalled. Clamped rather than a
-// bare unsigned subtraction, so it can never report a wrapped 49-day hold.
-unsigned long pumpStalledRetryMs() {
-  if (!pumpStalled) return 0;
-  unsigned long elapsed = millis() - pumpStallStart;
-  if (elapsed >= PUMP_STALL_RETRY_MS) return 0;
-  return PUMP_STALL_RETRY_MS - elapsed;
-}
-
-void update12VEnable(bool pumpDemandNow) {
-  // ---- stall detection first, so the cut lands on this very loop ----
-  // is12VOvercurrent() also does the debug print, rate-limited unless it trips.
-  bool overcurrent = is12VOvercurrent();
-
-  if (overcurrent) {
-    if (!pumpStalled) {
-      DBG_PRINTF("[PUMP] 12V overcurrent, cutting 12V enable now; retry hold %lums\n",
-                 (unsigned long)PUMP_STALL_RETRY_MS);
-    }
-    pumpStalled = true;
-    // Restarted on EVERY overcurrent sample, not just the first. The retry hold
-    // is therefore measured from the last bad reading and can only elapse after
-    // the rail has been clean for the entire window - a pump that trips the
-    // instant it is re-energised never gets a second attempt.
-    pumpStallStart = millis();
-  } else if (pumpStalled && (millis() - pumpStallStart >= PUMP_STALL_RETRY_MS)) {
-    pumpStalled = false;
-    DBG_PRINTLN("[PUMP] rail clean for the retry hold, stall cleared");
-  }
-
-  // ---- now decide the pin ----
-  static bool lastPumpDemand = false;
-  bool enable = false;
-
-  if (pumpStalled) {
-    // Cut, and keep the anti-short-cycle hold from ever re-energising it. That
-    // hold exists to smooth a demand transition; honouring it here would hold an
-    // overcurrenting pump powered for up to PUMP_OFF_DELAY_MS after the fault,
-    // which is exactly the delay the stall cut exists to avoid. Cancelling it
-    // rather than pausing it also means a demand edge during a stall cannot
-    // leave a stale timer that fires later and re-enables the pin.
-    pumpOffTimerActive = false;
-  } else if (pumpDemandNow) {
-    pumpOffTimerActive = false;
-    enable = true;
-  } else {
-    // Normal demand-driven stop, with the anti-short-cycle hold.
-    if (lastPumpDemand && !pumpOffTimerActive) {
-      pumpOffTimerActive = true;
-      pumpOffTimerStart = millis();
-    }
-    if (pumpOffTimerActive && (millis() - pumpOffTimerStart < PUMP_OFF_DELAY_MS)) {
-      enable = true; // still holding on during the delay
-    } else {
-      pumpOffTimerActive = false;
-    }
-  }
-
-  digitalWrite(PIN_12V_EN, enable ? HIGH : LOW);
-  // Tracks DEMAND, not the final pin state. Edge-detecting on the pin instead
-  // would miss a demand drop that happened while a stall was cutting the pump,
-  // and the anti-short-cycle hold would then never start.
-  lastPumpDemand = pumpDemandNow;
-}
-
-// =========================================================================
-// MODE-SELECT SWITCH INPUTS - ACTIVE LOW (switch closes to GND), internal
-// pull-ups enabled in setup(), plus a stability filter per input.
-// =========================================================================
-void setupSwitchPin(int pin) {
-  if (pin < 0) return; // position not wired - nothing to configure
-  pinMode(pin, INPUT_PULLUP);
-}
-
-bool readSwitchActive(int pin) {
-  if (pin < 0) return false; // position not wired, so it can never be active
-  return digitalRead(pin) == LOW;
-}
-
-// Publish `raw` as the accepted value only once it has been stable for
-// SWITCH_DEBOUNCE_MS. Any change restarts the window, so a bouncing contact
-// never reaches the mode selection.
-void updateDebounced(DebouncedInput &d, bool raw) {
+// Accepts a new value once it has been steady for DEBOUNCE_MS.
+bool debounce(Debounced &d, uint8_t raw) {
   if (raw != d.candidate) {
-    // Different from the reading being confirmed - restart the window.
     d.candidate = raw;
-    d.candidateSince = millis();
-    return;
+    d.since = millis();
+  } else if (raw != d.stable && millis() - d.since >= DEBOUNCE_MS) {
+    d.stable = raw;
+    return true;
   }
-  if (d.candidate != d.stable && (millis() - d.candidateSince >= SWITCH_DEBOUNCE_MS)) {
-    d.stable = d.candidate;
+  return false;
+}
+
+void readInputs() {
+  uint8_t raw = (digitalRead(PIN_SWITCH_2) == LOW ? 1 : 0) |
+                (digitalRead(PIN_SWITCH_3) == LOW ? 2 : 0) |
+                (digitalRead(PIN_SWITCH_4) == LOW ? 4 : 0);
+  switchMoved = debounce(switchInput, raw);
+  debounce(timerInput, digitalRead(PIN_TIMER) == LOW ? 1 : 0);
+
+  capAdc = readAdc(PIN_CAP_SENSE);
+  railAdc = readAdc(PIN_RAIL_SENSE);
+  if (railAdc > railPeak) railPeak = railAdc;
+}
+
+// ============================ MECHANICAL TIMER ===========================
+// Nothing starts while the timer contact is open. If it opens during a run,
+// whatever is already running may carry on for TIMER_GRACE_MS so the timer can
+// be wound up again; moving the switch restarts that countdown. The grace never
+// starts a load that is off (see updateDemand()).
+void updateTimerGrace() {
+  bool wasOn = timerOn;
+  timerOn = timerInput.stable;
+  bool anythingOn = pumpOn || compressorOn;
+
+  if (timerOn || !anythingOn) {
+    graceActive = false;
+  } else if (wasOn) {
+    graceActive = true;
+    graceStart = millis();
+    DBG("[TIMER] ended during a run, grace started\n");
+  } else if (graceActive) {
+    if (switchMoved) graceStart = millis();
+    if (millis() - graceStart >= TIMER_GRACE_MS) graceActive = false;
   }
 }
 
-void readSwitchInputs() {
-  // int, not uint8_t: an unwired position is -1, which won't narrow.
-  const int pins[SWITCH_COUNT] = {
-    PIN_SWITCH_1, PIN_SWITCH_2, PIN_SWITCH_3, PIN_SWITCH_4
-  };
-  bool states[SWITCH_COUNT];
-
-  for (uint8_t i = 0; i < SWITCH_COUNT; i++) {
-    updateDebounced(switchDebounce[i], readSwitchActive(pins[i]));
-    states[i] = switchDebounce[i].stable;
-  }
-
-  switch1State = states[0];
-  switch2State = states[1];
-  switch3State = states[2];
-  switch4State = states[3];
-
-  // Movement detection, as a bitmask over the accepted switch readings rather
-  // than over the selected mode. A bitmask catches a switch that goes to a
-  // different position and straight back again, which a mode comparison would
-  // miss entirely - and "nudge it off and back" is exactly how the user
-  // restarts a run that the external mechanical timer has cut out, so it has to
-  // be detected even though the mode ends up unchanged.
-  uint8_t mask = (switch1State ? 1 : 0) | (switch2State ? 2 : 0) |
-                 (switch3State ? 4 : 0) | (switch4State ? 8 : 0);
-  switchMovedThisLoop = (mask != lastSwitchMask);
-  lastSwitchMask = mask;
-
-  if (switchMovedThisLoop) buzzOnce(BUZZER_POSITION_CLICK_MS, false);
-}
-
-// =========================================================================
-// SYSTEM ENABLE - the external mechanical timer's contact on GPIO4
-//
-// This is an input from a mechanical time switch wired to the machine, NOT one
-// of the microcontroller's own timers and NOT related to any of the software
-// timeouts elsewhere in this sketch. It carries a single bit: is the timer
-// running, or not.
-//
-// ACTIVE LOW, matching the internal pull-up in setup(): the timer's enable
-// contact is normally open and idles the pin HIGH, and the timer pulls it LOW
-// for as long as it is running. The resting state - timer wound down, or the
-// wire not yet connected - is therefore "system not enabled", which is the
-// safe direction: nothing can start.
-//
-// Debounced with the same filter as the mode switch, because it is a mechanical
-// contact and will bounce exactly as the switch does.
-// =========================================================================
-bool readSystemEnableActive() {
-  return digitalRead(PIN_SYSTEM_ENABLE) == LOW;
-}
-
-// How much of the restart window is left, in ms. 0 when the timer is enabled, or
-// when no window is open. Expired windows are closed here so a later switch move
-// cannot resurrect one.
-unsigned long systemEnableHoldRemaining() {
-  if (!systemEnableWindowOpen) return 0;
-  unsigned long elapsed = millis() - systemEnableWindowStart;
-  if (elapsed >= SYSTEM_ENABLE_HOLD_MS) {
-    systemEnableWindowOpen = false;
-    return 0;
-  }
-  return SYSTEM_ENABLE_HOLD_MS - elapsed;
-}
-
-// Is any real load actually energised right now? Decides whether the restart
-// window has a live run to sustain. Read from the OUTPUT pins rather than from
-// the demand flags, because the demand flags are what the window is about to
-// influence - asking them would be circular. The pins are one loop stale at this
-// point in the cycle, which is irrelevant for a 2 minute window.
-bool anyLoadActive() {
-  return compressorRunning || (digitalRead(PIN_12V_EN) == HIGH);
-}
-
-// Owns the restart window. Called every loop before applyMode().
-//
-// CRITICAL: the window can only SUSTAIN a run that was already happening. It can
-// never authorise a new start. The enable opening while the machine is already
-// idle opens NO window at all, so with the contact open and everything stopped,
-// the only thing that can ever start a load is the contact closing again.
-//
-// That distinction is the whole point of the gate. An earlier version of this
-// function opened the window on the enable dropping unconditionally, which meant
-// a fully idle machine with the contact open could still charge its capacitor
-// and pull the contacts in - the window was authorising a start rather than
-// keeping one alive, so a user who disconnected the enable, then discharged the
-// capacitor, got a compressor they had no enable for.
-//
-//   - The timer's contact closing: the window is dropped and normal gating takes
-//     over.
-//   - The contact opening with a load live: the window opens, to keep that load
-//     running for SYSTEM_ENABLE_HOLD_MS so the run can be picked back up without
-//     a full stop, capacitor discharge and re-charge.
-//   - The mode switch moving while a window is open: RE-ARMS it, giving a fresh
-//     SYSTEM_ENABLE_HOLD_MS from the moment the user touched it. Driven off the
-//     movement bitmask, so "nudge it off and back" counts even though the mode
-//     ends up unchanged. This only applies to an ALREADY open window, so moving
-//     the switch with the enable genuinely off still starts nothing.
-//
-// This only ever gates DEMAND. It cannot switch an output on by itself, and it
-// cannot delay the compressor's own protections - the capacitor interlock and the
-// precharge fault both act every loop regardless of demand - nor a pump stall
-// cut, which update12VEnable() applies on the first overcurrent sample.
-void updateSystemEnable() {
-  updateDebounced(systemEnableDebounce, readSystemEnableActive());
-  bool enabled = systemEnableDebounce.stable;
-
-  if (enabled) {
-    systemEnableWindowOpen = false; // timer running: no window needed
-  } else if (systemEnableState) {
-    // The enable just dropped. This branch only runs on the falling edge,
-    // because systemEnableState is not updated until the bottom of the function.
-    if (anyLoadActive()) {
-      systemEnableWindowOpen = true;
-      systemEnableWindowStart = millis();
-      DBG_PRINTF("[ENABLE] timer contact opened mid-run, sustaining for %lums\n",
-                 (unsigned long)SYSTEM_ENABLE_HOLD_MS);
-    } else {
-      DBG_PRINTLN("[ENABLE] timer contact opened with every load already idle - "
-                  "no restart window; nothing can start until it closes again");
+// ================================= MODE ==================================
+void updateMode() {
+  if (switchMoved) {
+    switchFault = false;
+    switch (switchInput.stable) {
+      case 0: selectedMode = MODE_OFF;     break;
+      case 1: selectedMode = MODE_PUMP;    break;
+      case 2: selectedMode = MODE_CHILLER; break;
+      case 4: selectedMode = MODE_BOTH;    break;
+      default:                       // two positions at once: wiring fault
+        selectedMode = MODE_OFF;
+        switchFault = true;
+        break;
     }
+    selectedAt = millis();
+    beep(1, BEEP_CLICK_MS);
   }
 
-  if (!enabled && switchMovedThisLoop && systemEnableHoldRemaining() > 0) {
-    // The user is touching the switch inside a window they already earned, so
-    // re-arm it. Deliberately requires an open window, so this cannot become a
-    // way to start loads with the enable disconnected.
-    systemEnableWindowStart = millis();
-    DBG_PRINTLN("[ENABLE] switch moved during the restart window, re-armed");
-  }
-
-  systemEnableState = enabled;
-}
-
-// The single answer to "may anything run right now", used by applyMode() for
-// EVERY mode. True when the mechanical timer's contact is closed, or while the
-// restart window after it opened is still running out.
-bool systemAllowsRun() {
-  return systemEnableState || systemEnableHoldRemaining() > 0;
-}
-
-ChillerMode getSwitchMode() {
-  // Position 1 is OFF and has no pin of its own (PIN_SWITCH_1 is -1), so it is
-  // selected implicitly: whenever none of the wired positions 2/3/4 read
-  // active, the switch is sitting in position 1. Its own input is ignored for
-  // selection either way, which is what makes an unwired position 1 usable.
-  //
-  // Anything else - more than one wired position active - is a wiring fault or a
-  // transition glitch. The debounce in readSwitchInputs() should have filtered
-  // the glitch already, but if one gets through it still fails safe to OFF
-  // rather than picking an arbitrary position and running the wrong hardware.
-  if (!switch2State && !switch3State && !switch4State) return MODE_OFF;
-  if (switch2State && switch3State) return MODE_OFF;
-  if (switch2State && switch4State) return MODE_OFF;
-  if (switch3State && switch4State) return MODE_OFF;
-  if (switch2State) return MODE_PUMP_ONLY;
-  if (switch3State) return MODE_CHILLER_ONLY;
-  return MODE_BOTH; // switch4State
-}
-
-// Sole owner of selectedMode and currentMode, called every loop before
-// applyMode(). A change to the switch reading is stamped and then ignored until
-// the delay has run out, so the mode in effect cannot change without the hold
-// being served first.
-void updateModeSelection(ChillerMode selected) {
-  if (selected != selectedMode) {
-    selectedMode = selected;
-    modeChangeStart = millis();
-    return; // the hold starts now; the mode in effect does not move yet
-  }
-  if (currentMode == selectedMode) return;                  // already caught up
-  if (millis() - modeChangeStart < MODE_SWITCH_DELAY_MS) return; // still holding
-  currentMode = selectedMode;
-  // The mode has now actually taken effect. This is the acknowledgement buzz, so
-  // it lands here rather than at the moment the switch was moved.
-  buzzOnce(BUZZER_MODE_START_MS, true);
-  DBG_PRINTF("[MODE] now %s\n", modeName());
-}
-
-void applyMode() {
-  // The external mechanical timer gates EVERY mode, not just the compressor.
-  // The switch chooses WHICH loads run; the timer decides WHETHER anything runs
-  // at all. With its contact open, or absent entirely, both demand flags stay
-  // false in PUMP_ONLY as well as the chiller modes - so on boot with the
-  // switch already in CHILLER the outputs are configured but completely idle,
-  // which is the required resting state.
-  bool systemEnabled = systemAllowsRun();
-
-  bool modePump     = (currentMode == MODE_PUMP_ONLY || currentMode == MODE_BOTH);
-  bool modeChiller  = (currentMode == MODE_CHILLER_ONLY || currentMode == MODE_BOTH);
-
-  pumpRequested = modePump && systemEnabled;
-  compressorRequested = modeChiller && systemEnabled;
-
-  // Manual test overrides from the web UI take priority for the compressor
-  // demand path only. This only sets the DEMAND flag - it cannot reach the
-  // compressor output, which stays behind updateCompressorInterlock(). The
-  // system enable still gates it, so an override cannot start the compressor
-  // while the mechanical timer's contact is open.
-  if (testCompressorDemandOverrideActive) {
-    compressorRequested = testCompressorDemandOverride && systemEnabled;
+  if (currentMode != selectedMode && millis() - selectedAt >= MODE_DELAY_MS) {
+    currentMode = selectedMode;
+    if (currentMode == MODE_OFF) faultClearRequested = fault;
+    DBG("[MODE] %d\n", currentMode);
   }
 }
 
-// =========================================================================
-// STATUS LEDS - plain red LEDs on one PWM output.
+// Turns mode or test into demand for the pump and the compressor. Demand is
+// only a request: updatePump() and updateCompressor() apply their own lockouts.
+void updateDemand() {
+  bool pump = currentMode == MODE_PUMP || currentMode == MODE_BOTH || activeTest == TEST_PUMP;
+  bool compressor = currentMode == MODE_CHILLER || currentMode == MODE_BOTH || activeTest == TEST_COMPRESSOR;
+
+  wantPump       = pump       && (timerOn || (graceActive && pumpOn));
+  wantCompressor = compressor && (timerOn || (graceActive && compressorOn));
+
+  // Beep when a mode takes effect, or when the timer lets a waiting mode start.
+  static Mode lastMode = MODE_OFF;
+  static bool lastAble = false;
+  bool able = currentMode != MODE_OFF && (wantPump || (wantCompressor && !fault));
+  if (currentMode != lastMode) {
+    if (currentMode == MODE_OFF) beep(1, BEEP_SHORT_MS);
+    else if (able)               beep(1, BEEP_LONG_MS);
+    else                         beep(2, BEEP_SHORT_MS);
+  } else if (able && !lastAble) {
+    beep(1, BEEP_LONG_MS);
+  }
+  lastMode = currentMode;
+  lastAble = able;
+}
+
+// ============================== OUTPUT TESTS =============================
+// Why a test cannot run right now, or nullptr if it can.
+const char *testBlockedReason(Test t) {
+  if (switchFault || selectedMode != MODE_OFF || currentMode != MODE_OFF) return "Turn the switch to Off first";
+  if (TESTS[t].needsTimer && !timerOn) return "Wind the timer first";
+  if ((t == TEST_COMPRESSOR || t == TEST_CHARGE) && fault) return "Clear the fault first";
+  if (t == TEST_CHARGE && compPhase != COMP_IDLE && activeTest != TEST_CHARGE) return "Compressor is still stopping";
+  return nullptr;
+}
+
+// Ends the running test when its time is up or a lockout applies.
+void updateTest() {
+  if (activeTest == TEST_NONE) return;
+  if (millis() - testStart >= TESTS[activeTest].durationMs || testBlockedReason(activeTest)) {
+    DBG("[TEST] %s ended\n", TESTS[activeTest].name);
+    activeTest = TEST_NONE;
+  }
+}
+
+// =============================== COMPRESSOR ==============================
+void raiseFault() {
+  fault = true;
+  faultClearRequested = false;
+  faultAt = millis();
+  snprintf(faultText, sizeof(faultText), "Capacitor only reached %.2f V of %.2f V in %lu s",
+           toVolts(capAdc), toVolts(capHigh), CHARGE_TIMEOUT_MS / 1000);
+  DBG("[FAULT] %s\n", faultText);
+}
+
+// A fault clears only when asked: by turning the switch to Off or from the web
+// page, and never sooner than FAULT_REST_MS after it happened.
+void updateFaultReset() {
+  if (fault && faultClearRequested && millis() - faultAt >= FAULT_REST_MS) {
+    fault = false;
+    faultClearRequested = false;
+    DBG("[FAULT] cleared\n");
+  }
+}
+
+// The start lockout, and the only writer of the charge and compressor pins:
 //
-// OFF                   dark
-// any running mode      flashing, LED_FLASH_MS on and off
-// mode change pending   flashing fast, LED_FLASH_PENDING_MS on and off
+//   IDLE      leaves only when the capacitor is seen discharged (<= capLow)
+//   CHARGING  closes the contacts only when it is seen charged (>= capHigh),
+//             and faults if that takes longer than CHARGE_TIMEOUT_MS
+//   RUNNING   holds the contacts for the minimum run time and the off-delay
 //
-// This reads the mode state only; it cannot reach the pump or the compressor.
-// =========================================================================
-void updateStatusLeds() {
-  static uint8_t lastDuty = 0; // setup() leaves the LEDs off
+// A capacitor that is slow to drain is not a fault. It cannot do any harm while
+// the contacts are open, so the start just waits for it.
+void updateCompressor() {
+  bool closeContacts = false;
+  bool chargeCap = false;
+  bool wait = false;
 
-  bool pending = (currentMode != selectedMode);
-  unsigned long flashMs = pending ? LED_FLASH_PENDING_MS : LED_FLASH_MS;
-  bool active = pending || currentMode != MODE_OFF;
-  bool lit = active && (millis() / flashMs) % 2 == 0;
-
-  uint8_t duty = lit ? LED_BRIGHTNESS : 0;
-  if (duty == lastDuty) return;
-  lastDuty = duty;
-  ledcWrite(PIN_LED, duty);
-}
-
-// =========================================================================
-// FAULT LATCH + DISPLAY STATE
-// The start sequence itself lives in updateCompressorInterlock(), which owns
-// the charge and compressor outputs and raises compressorFault if the
-// capacitor never charges. All this does is latch that into STATE_FAULT,
-// decide when it is safe to clear again, and project CapSeq into the
-// STATE_* value used for the LEDs, web UI and debug output.
-// =========================================================================
-void runStateMachine() {
-  if (compressorFault) {
-    state = STATE_FAULT;
-
-    // Clear only after the chiller demand has been removed for the full reset
-    // hold, so bouncing the switch cannot immediately re-charge a bad
-    // capacitor. While the fault is latched the interlock keeps both the
-    // charge and compressor outputs off regardless of demand.
-    if (compressorRequested) {
-      faultResetArmed = false;
+  if (fault) {
+    compPhase = COMP_IDLE;
+  } else if (compPhase == COMP_IDLE) {
+    if (wantCompressor) {
+      if (capAdc <= capLow) {
+        compPhase = COMP_CHARGING;
+        chargeStart = millis();
+      } else {
+        wait = true;
+      }
+    } else if (activeTest == TEST_CHARGE) {
+      chargeCap = true;              // charge only, the contacts stay open
+    }
+  } else if (compPhase == COMP_CHARGING) {
+    if (!wantCompressor) {
+      compPhase = COMP_IDLE;
+    } else if (millis() - chargeStart >= CHARGE_TIMEOUT_MS) {
+      compPhase = COMP_IDLE;
+      raiseFault();
     } else {
-      if (!faultResetArmed) {
-        faultResetArmed = true;
-        faultResetStart = millis();
-      } else if (millis() - faultResetStart >= FAULT_RESET_HOLD_MS) {
-        compressorFault = false;
-        faultResetArmed = false;
-        faultReason = "";
-        DBG_PRINTLN("[FAULT] cleared, interlock reset to WAIT_DISCHARGE");
+      chargeCap = true;
+      if (capAdc >= capHigh) {
+        compPhase = COMP_RUNNING;
+        runStart = millis();
+        stopping = false;
+        closeContacts = true;
       }
     }
-    return;
-  }
-
-  faultResetArmed = false;
-
-  switch (capSeq) {
-    case CAP_SEQ_CHARGING: state = STATE_PRECHARGE; break;
-    case CAP_SEQ_RUNNING:  state = STATE_RUN;       break;
-    default:               state = STATE_IDLE;      break;
-  }
-}
-
-// =========================================================================
-// WIFI / OTA / CAPTIVE PORTAL
-// =========================================================================
-// All of this is polled from serviceWifi() once per loop() and never blocks.
-// =========================================================================
-
-// 404 for unknown paths on the real network. Installed over the captive
-// portal's catch-all, which would otherwise keep answering every mistyped URL
-// with the config page.
-void handleNotFound() {
-  if (apMode) {
-    server.send(200, "text/html", PAGE_CONFIG); // portal detection probe
   } else {
-    server.send(404, "text/plain", "Not found");
-  }
-}
-
-// Register the live-status routes. Called on every successful STA connection so
-// a device that reached the AP first still ends up with a working status page.
-void registerStatusRoutes() {
-  server.on("/", handleRoot);
-  server.on("/status", handleStatusJson);
-  server.on("/test/fan", handleTestFan);
-  server.on("/test/buzzer", handleTestBuzzer);
-  server.on("/test/compressor", handleTestCompressor);
-  server.on("/set/thresholds", handleSetThresholds);
-  server.on("/set/current", handleSetCurrentLimit);
-  server.on("/set/fanfloor", handleSetFanFloor);
-  server.on("/set/buzzer", handleSetBuzzer);
-  server.on("/cal/reset", handleCalReset);
-  server.onNotFound(handleNotFound);
-  server.begin();
-}
-
-// Tear the AP down when STA comes up, and swap the status routes in. The
-// captive portal's catch-all has to go, or every request on the real network
-// would keep being answered with the config page.
-void leaveCaptivePortal() {
-  dnsServer.stop();
-  WiFi.softAPdisconnect(true);
-  apMode = false;
-  WiFi.mode(WIFI_STA);
-  registerStatusRoutes();
-  DBG_PRINTLN("[WIFI] left captive portal, status page now available");
-}
-
-void onWifiConnected() {
-  wifiPhase = WIFI_PHASE_CONNECTED;
-  if (apMode) leaveCaptivePortal();
-
-  if (!otaReady) { setupOTA(); otaReady = true; }
-  if (!mdnsReady) {
-    if (MDNS.begin(HOSTNAME)) {
-      mdnsReady = true;
-      DBG_PRINTLN("mDNS started: " HOSTNAME ".local");
+    if (wantCompressor) {
+      stopping = false;
+    } else if (!stopping) {
+      stopping = true;
+      stopStart = millis();
+    }
+    bool mayStop = stopping &&
+                   millis() - runStart >= COMPRESSOR_MIN_RUN_MS &&
+                   millis() - stopStart >= COMPRESSOR_OFF_DELAY_MS;
+    if (mayStop) {
+      compPhase = COMP_IDLE;
+    } else {
+      closeContacts = true;
+      chargeCap = true;
     }
   }
-  lastWifiAttempt = millis();
-  DBG_PRINTLN("[WIFI] connected: " + WiFi.localIP().toString());
+  if (compPhase != COMP_RUNNING) stopping = false;
+
+  if (wait && !draining) drainStart = millis();
+  draining = wait;
+
+  digitalWrite(PIN_COMPRESSOR, closeContacts ? HIGH : LOW);
+  digitalWrite(PIN_CAP_CHARGE, chargeCap ? HIGH : LOW);
+  compressorOn = closeContacts;
+  charging = chargeCap;
 }
 
-// Kick off a non-blocking connection attempt. No waiting here - the result is
-// picked up by serviceWifi() on the following loops.
-void startWifiAttempt() {
-  lastWifiAttempt = millis();
-  wifiConnectStart = millis();
-  wifiPhase = WIFI_PHASE_CONNECTING;
-  // Stay in APSTA while the AP is up so the captive portal remains reachable
-  // during a retry; drop to plain STA if it isn't.
-  WiFi.mode(apMode ? WIFI_AP_STA : WIFI_STA);
-  WiFi.setHostname(HOSTNAME);
-  WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());
-  WiFi.setTxPower(WIFI_POWER_8_5dBm); // right after begin() per spec
-  DBG_PRINTLN("[WIFI] connecting" + String(apMode ? " (AP still up)" : ""));
+// The condenser fan always runs with the compressor. A test can only add to that.
+void updateFan() {
+  fanOn = compressorOn || activeTest == TEST_FAN;
+  digitalWrite(PIN_FAN, fanOn ? HIGH : LOW);
 }
 
-void startCaptivePortal() {
-  apMode = true;
-  WiFi.mode(WIFI_AP_STA); // APSTA, not AP: STA must stay available to retry on
-  WiFi.softAP(HOSTNAME); // open AP named "chiller" -- TODO: add AP password
-  dnsServer.start(53, "*", WiFi.softAPIP());
-  server.on("/", handleRoot);
-  server.on("/save", HTTP_POST, handleSave);
-  server.onNotFound(handleRoot); // catch-all so captive portal detection works
-  server.begin();
-  DBG_PRINTLN("[WIFI] captive portal started, AP IP: " + WiFi.softAPIP().toString() +
-              " - will keep retrying the saved network every " +
-              String(WIFI_RETRY_INTERVAL_MS / 1000) + "s");
-}
+// ================================== PUMP =================================
+// Too much rail current cuts the pump on the same loop. It is tried again once
+// the rail has been clean for PUMP_RETRY_MS. The compressor is not affected.
+void updatePump() {
+  bool over = pumpLimit > 0 && railAdc > pumpLimit;
 
-// Non-blocking connection manager. Called every loop(), before the web server.
-void serviceWifi() {
-  if (wifiReconnectRequested) {
-    wifiReconnectRequested = false;
-    startWifiAttempt();
-    return;
-  }
-
-  if (wifiPhase == WIFI_PHASE_CONNECTING) {
-    if (WiFi.status() == WL_CONNECTED) {
-      onWifiConnected();
-    } else if (millis() - wifiConnectStart >= WIFI_CONNECT_TIMEOUT_MS) {
-      // This attempt gave up. Not fatal - fall back to retrying on the interval.
-      // Drop to the AP if we aren't in it yet, so the user has a way in.
-      DBG_PRINTLN("[WIFI] attempt timed out");
-      wifiPhase = WIFI_PHASE_IDLE;
-      if (!apMode) startCaptivePortal();
+  if (over && (wantPump || pumpTripped)) {
+    if (!pumpTripped) {
+      pumpTripped = true;
+      pumpTripCount++;
+      pumpTripAdc = railAdc;
+      DBG("[PUMP] overcurrent, adc %d > %d\n", railAdc, pumpLimit);
     }
-    return;
+    pumpTripAt = millis();
+  } else if (pumpTripped && millis() - pumpTripAt >= PUMP_RETRY_MS) {
+    pumpTripped = false;
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
-    // Came up without us starting the phase (e.g. the AP scan finished).
-    if (wifiPhase != WIFI_PHASE_CONNECTED) onWifiConnected();
-    return;
-  }
-
-  // Idle and not connected - retry on the interval. This runs whether or not
-  // the AP is up, which is the point: the old code only retried in the
-  // !apMode branch, so once the captive portal started nothing ever retried
-  // again and the device needed a power cycle to get back on the network.
-  if (millis() - lastWifiAttempt >= WIFI_RETRY_INTERVAL_MS) {
-    startWifiAttempt();
-  }
+  pumpOn = wantPump && !pumpTripped;
+  digitalWrite(PIN_PUMP, pumpOn ? HIGH : LOW);
 }
 
-void setupOTA() {
-  ArduinoOTA.setHostname(HOSTNAME);
-  ArduinoOTA.onStart([]() { DBG_PRINTLN("OTA start"); });
-  ArduinoOTA.onEnd([]()   { DBG_PRINTLN("OTA end"); });
-  ArduinoOTA.onError([](ota_error_t error) { DBG_PRINTF("OTA error[%u]\n", error); });
-  ArduinoOTA.begin();
+// ============================ BUZZER AND LIGHTS ==========================
+void beep(uint8_t count, unsigned long ms) {
+  beepCount = count;
+  beepMs = ms;
+  beepStart = millis();
 }
 
-// =========================================================================
-// WEB HANDLERS (markup lives in html.h)
-// =========================================================================
-const char* stateName() {
-  switch (state) {
-    case STATE_IDLE:      return "IDLE";
-    case STATE_PRECHARGE: return "PRECHARGE";
-    case STATE_RUN:        return "RUN";
-    case STATE_FAULT:      return "FAULT";
-    default:               return "UNKNOWN";
+void updateBuzzer() {
+  bool want = activeTest == TEST_BUZZER;
+  if (beepCount > 0) {
+    unsigned long elapsed = millis() - beepStart;
+    unsigned long period = beepMs + BEEP_GAP_MS;
+    if (elapsed >= beepCount * period) beepCount = 0;
+    else if (elapsed % period < beepMs) want = true;
   }
-}
-
-const char* modeName() {
-  switch (currentMode) {
-    case MODE_OFF:          return "OFF";
-    case MODE_PUMP_ONLY:    return "PUMP_ONLY";
-    case MODE_CHILLER_ONLY: return "CHILLER_ONLY";
-    case MODE_BOTH:         return "BOTH";
-    default:                return "UNKNOWN";
-  }
-}
-
-// The position the switch is actually sitting in, which differs from the mode
-// in effect only while the MODE_SWITCH_DELAY_MS hold is running.
-const char* selectedModeName() {
-  switch (selectedMode) {
-    case MODE_OFF:          return "OFF";
-    case MODE_PUMP_ONLY:    return "PUMP_ONLY";
-    case MODE_CHILLER_ONLY: return "CHILLER_ONLY";
-    case MODE_BOTH:         return "BOTH";
-    default:                return "UNKNOWN";
-  }
-}
-
-void handleRoot() {
-  if (apMode) {
-    server.send(200, "text/html", PAGE_CONFIG);
+  if (want == toneOn) return;
+  toneOn = want;
+  if (want) {
+    tone(PIN_BUZZER, buzzerHz);
   } else {
-    server.send(200, "text/html", PAGE_STATUS);
+    noTone(PIN_BUZZER);
+    digitalWrite(PIN_BUZZER, LOW);   // never leave DC on the buzzer
   }
 }
 
-// Save new credentials and reconnect without rebooting. The reboot used to be
-// the only way back onto the network after a portal visit; with the retry
-// state machine in place we can just reconnect, which keeps the running chiller
-// uninterrupted. The response is written to the socket first, and the actual
-// attempt is deferred to the next loop() via a flag, so there is no delay()
-// stalling the interlock.
-void handleSave() {
-  String ssid = server.arg("ssid");
-  String pass = server.arg("pass");
-  if (ssid.length() > 0) {
-    saveSettings(ssid, pass);
-    server.send(200, "text/html",
-                "<!doctype html><meta name=viewport content='width=device-width'>"
-                "<body style='font-family:sans-serif;padding:2em'>"
-                "<h2>Saved</h2><p>Connecting to " + ssid + "...</p>"
-                "<p>This page will not update. Reconnect to your normal network "
-                "and browse to <b>http://" HOSTNAME ".local</b> or the IP shown "
-                "in the serial log.</p>"
-                "<p>The access point stays up while it retries, so you can come "
-                "back here if it does not connect.</p>");
-    wifiReconnectRequested = true;
-  } else {
-    server.send(400, "text/plain", "Missing SSID");
+void updateLights() {
+  unsigned long now = millis();
+  bool lit = false;
+  if (activeTest == TEST_LIGHTS) {
+    lit = true;
+  } else if (currentMode != selectedMode) {
+    lit = ((now - selectedAt) / LED_SELECTED_MS) % 2 == 0;  // lit from the first moment
+  } else if (currentMode != MODE_OFF) {
+    bool running = (wantPump && !pumpTripped) || (wantCompressor && !fault);
+    lit = running ? (now / LED_ON_MS) % 2 == 0
+                  : now % LED_BLOCKED_MS < LED_SELECTED_MS;
+  }
+  if (lit == ledOn) return;
+  ledOn = lit;
+  ledcWrite(PIN_LED, lit ? LED_BRIGHTNESS : 0);
+}
+
+// ================================ SETTINGS ===============================
+float toVolts(int adc) { return adc * ADC_REF_V / ADC_MAX; }
+
+int toAdc(float volts) {
+  if (!(volts > 0)) return 0;
+  if (volts > ADC_REF_V) return ADC_MAX;
+  return (int)(volts / ADC_REF_V * ADC_MAX + 0.5f);
+}
+
+// The gap between the two levels is what stops the contacts closing on a
+// capacitor that never drained, so it is checked on every save and every load.
+bool capLevelsValid(int low, int high) {
+  return low >= CAP_LOW_FLOOR && high <= ADC_MAX && high - low >= CAP_MIN_GAP;
+}
+
+void loadSettings() {
+  prefs.begin("chiller", false);
+  wifiSsid  = prefs.getString("ssid", MYSSIDIOT);
+  wifiPass  = prefs.getString("pass", MYPSKIOT);
+  capLow    = prefs.getInt("capdis", DEFAULT_CAP_LOW);
+  capHigh   = prefs.getInt("capchg", DEFAULT_CAP_HIGH);
+  pumpLimit = prefs.getInt("adcmax", DEFAULT_PUMP_LIMIT);
+  buzzerHz  = prefs.getInt("buzzerhz", 2000);
+  prefs.end();
+
+  if (!capLevelsValid(capLow, capHigh)) {
+    capLow = DEFAULT_CAP_LOW;
+    capHigh = DEFAULT_CAP_HIGH;
+  }
+  if (pumpLimit <= 0 || pumpLimit > ADC_MAX) pumpLimit = DEFAULT_PUMP_LIMIT;
+  if (buzzerHz < BUZZER_HZ_MIN || buzzerHz > BUZZER_HZ_MAX) buzzerHz = 2000;
+}
+
+void saveInt(const char *key, int value) {
+  prefs.begin("chiller", false);
+  prefs.putInt(key, value);
+  prefs.end();
+}
+
+// =============================== WEB SERVER ==============================
+void registerRoutes() {
+  server.on("/", HTTP_GET, []() { server.send(200, "text/html", apMode ? PAGE_WIFI : PAGE_MAIN); });
+  server.on("/control", HTTP_GET, []() { server.send(200, "text/html", PAGE_MAIN); });
+  server.on("/wifi", HTTP_GET, []() { server.send(200, "text/html", PAGE_WIFI); });
+  server.on("/save", HTTP_POST, handleSaveWifi);
+  server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/api/test", HTTP_POST, handleTest);
+  server.on("/api/clearfault", HTTP_POST, []() { faultClearRequested = fault; sendOk(); });
+  server.on("/api/capacitor", HTTP_POST, handleSetCapacitor);
+  server.on("/api/pumplimit", HTTP_POST, handleSetPumpLimit);
+  server.on("/api/peakreset", HTTP_POST, []() { railPeak = 0; pumpTripCount = 0; sendOk(); });
+  server.on("/api/buzzer", HTTP_POST, handleSetBuzzer);
+  server.onNotFound([]() {
+    if (apMode) server.send(200, "text/html", PAGE_WIFI);   // captive portal probe
+    else server.send(404, "text/plain", "Not found");
+  });
+}
+
+void sendOk() { server.send(200, "text/plain", "ok"); }
+void sendError(const char *message) { server.send(400, "text/plain", message); }
+
+unsigned long msLeft(bool active, unsigned long start, unsigned long duration) {
+  unsigned long elapsed = millis() - start;
+  return active && elapsed < duration ? duration - elapsed : 0;
+}
+
+const char *resetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "power on";
+    case ESP_RST_BROWNOUT: return "supply voltage dipped";
+    case ESP_RST_SW:       return "software update or restart";
+    case ESP_RST_PANIC:    return "crash";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      return "watchdog";
+    default:               return "other";
   }
 }
 
-// "<gpio>=<HIGH|LOW>" so the web UI can show the raw pin state next to each
-// label. Reads the pin directly - never writes it. A negative pin means the
-// position is not wired, so report it as such rather than reading a bogus pin.
-String pinLevel(int pin) {
-  if (pin < 0) return "n/a";
-  return String(pin) + "=" + (digitalRead(pin) == HIGH ? "HIGH" : "LOW");
-}
+const char *yn(bool v) { return v ? "true" : "false"; }
 
-const char* capSeqName() {
-  switch (capSeq) {
-    case CAP_SEQ_WAIT_DISCHARGE: return "WAIT_DISCHARGE";
-    case CAP_SEQ_CHARGING:       return "CHARGING";
-    case CAP_SEQ_RUNNING:        return "RUNNING";
-    default:                     return "UNKNOWN";
+void handleStatus() {
+  static char json[1400];
+  unsigned long now = millis();
+  int n = snprintf(json, sizeof(json),
+    "{\"selected\":%d,\"mode\":%d,\"modeMs\":%lu,\"switchFault\":%s,"
+    "\"timer\":%s,\"graceMs\":%lu,"
+    "\"pump\":%s,\"compressor\":%s,\"fan\":%s,\"charge\":%s,\"buzzer\":%s,\"lights\":%s,"
+    "\"wantPump\":%s,\"wantCompressor\":%s,"
+    "\"phase\":%d,\"runMs\":%lu,\"stopping\":%s,\"stopMs\":%lu,\"draining\":%s,\"slowDrain\":%s,"
+    "\"capV\":%.2f,\"capAdc\":%d,\"capLowV\":%.2f,\"capHighV\":%.2f,"
+    "\"fault\":%s,\"faultText\":\"%s\",\"faultClearing\":%s,\"faultAgoMs\":%lu,"
+    "\"pumpTripped\":%s,\"pumpRetryMs\":%lu,\"pumpTrips\":%u,\"pumpTripV\":%.2f,"
+    "\"pumpLimitV\":%.2f,\"railV\":%.2f,\"railAdc\":%d,\"railPeakV\":%.2f,"
+    "\"buzzerHz\":%d,\"uptimeMs\":%lu,\"reset\":\"%s\","
+    "\"test\":\"%s\",\"testMs\":%lu,\"blocked\":{",
+    selectedMode, currentMode,
+    msLeft(currentMode != selectedMode, selectedAt, MODE_DELAY_MS), yn(switchFault),
+    yn(timerOn), msLeft(graceActive, graceStart, TIMER_GRACE_MS),
+    yn(pumpOn), yn(compressorOn), yn(fanOn), yn(charging), yn(toneOn), yn(ledOn),
+    yn(wantPump), yn(wantCompressor),
+    compPhase, compressorOn ? now - runStart : 0UL, yn(stopping),
+    max(msLeft(stopping, stopStart, COMPRESSOR_OFF_DELAY_MS), msLeft(stopping, runStart, COMPRESSOR_MIN_RUN_MS)),
+    yn(draining), yn(draining && now - drainStart >= DISCHARGE_WARN_MS),
+    toVolts(capAdc), capAdc, toVolts(capLow), toVolts(capHigh),
+    yn(fault), faultText, yn(faultClearRequested), faultText[0] ? now - faultAt : 0UL,
+    yn(pumpTripped), msLeft(pumpTripped, pumpTripAt, PUMP_RETRY_MS), pumpTripCount, toVolts(pumpTripAdc),
+    toVolts(pumpLimit), toVolts(railAdc), railAdc, toVolts(railPeak),
+    buzzerHz, now, resetReason(),
+    TESTS[activeTest].name, msLeft(activeTest != TEST_NONE, testStart, TESTS[activeTest].durationMs));
+
+  for (int t = TEST_NONE + 1; t < TEST_COUNT; t++) {
+    const char *why = testBlockedReason((Test)t);
+    n += snprintf(json + n, sizeof(json) - n, "%s\"%s\":\"%s\"",
+                  t > 1 ? "," : "", TESTS[t].name, why ? why : "");
   }
-}
-
-// Live JSON status for the web UI to poll (used by html.h page via fetch()).
-void handleStatusJson() {
-  int capAdcValue = readCapacitorADC();
-  // currentAdcValue is deliberately NOT re-sampled here. It is the shared
-  // per-loop sample set by sampleCurrentAdc(), so the count on the page is the
-  // exact value the stall cut and fan check compared against. Taking a second
-  // sample in the HTTP handler would report a different number from the one
-  // that actually tripped, and would add 8 ADC reads to the request path.
-  String json = "{";
-  json += "\"mode\":\"" + String(modeName()) + "\",";
-  // The switch position vs the mode in effect. They differ only while the
-  // MODE_SWITCH_DELAY_MS hold is running, and the countdown is what the UI
-  // shows so the delay reads as a deliberate wait rather than the switch having
-  // been ignored.
-  json += "\"selectedMode\":\"" + String(selectedModeName()) + "\",";
-  json += "\"modeChangeRemainingMs\":" + String(
-      (currentMode != selectedMode &&
-       millis() - modeChangeStart < MODE_SWITCH_DELAY_MS)
-        ? (MODE_SWITCH_DELAY_MS - (millis() - modeChangeStart)) : 0) + ",";
-  json += "\"state\":\"" + String(stateName()) + "\",";
-  json += "\"capSeq\":\"" + String(capSeqName()) + "\",";
-  json += "\"capArmed\":" + String(capSeq != CAP_SEQ_WAIT_DISCHARGE ? "true" : "false") + ",";
-  json += "\"capAdc\":" + String(capAdcValue) + ",";
-  json += "\"capVolts\":" + String(adcToVolts(capAdcValue), 2) + ",";
-  json += "\"capDischargedMax\":" + String(CAP_DISCHARGED_ADC_MAX) + ",";
-  json += "\"capChargedMin\":" + String(CAP_CHARGED_ADC_MIN) + ",";
-  json += "\"capDischargedVolts\":" + String(adcToVolts(CAP_DISCHARGED_ADC_MAX), 2) + ",";
-  json += "\"capChargedVolts\":" + String(adcToVolts(CAP_CHARGED_ADC_MIN), 2) + ",";
-  json += "\"capCharge\":" + String(digitalRead(PIN_CAP_CHARGE) == HIGH ? "true" : "false") + ",";
-  json += "\"capDischarging\":" + String(capDischargeTiming ? "true" : "false") + ",";
-  json += "\"capDischargeMs\":" + String(capDischargeTiming ? (millis() - capDischargeStart) : 0) + ",";
-  json += "\"capLastDischargeMs\":" + String(lastCapDischargeMs) + ",";
-  json += "\"compressorRunMs\":" + String(compressorRunning ? (millis() - compressorRunStart) : 0) + ",";
-  // A non-zero stop request means the contacts are held closed for the off-delay
-  // even though demand is gone. The UI shows the countdown so the hold is visible
-  // rather than looking like the switch was ignored.
-  json += "\"compressorStopPending\":" + String(compressorStopRequestedAt != 0 ? "true" : "false") + ",";
-  json += "\"compressorOffDelayRemaining\":" + String(
-      (compressorStopRequestedAt != 0 &&
-       millis() - compressorStopRequestedAt < COMPRESSOR_OFF_DELAY_MS)
-        ? (COMPRESSOR_OFF_DELAY_MS - (millis() - compressorStopRequestedAt)) : 0) + ",";
-  json += "\"currentAdc\":" + String(currentAdcValue) + ",";
-  json += "\"currentVolts\":" + String(currentAdcToVolts(currentAdcValue), 2) + ",";
-  json += "\"currentAdcMin\":" + String(calCurrentAdcSeen ? calCurrentAdcMin : 0) + ",";
-  json += "\"currentAdcMax\":" + String(calCurrentAdcSeen ? calCurrentAdcMax : 0) + ",";
-  json += "\"pumpStallLimit\":" + String(PUMP_STALL_ADC_MAX) + ",";
-  json += "\"pumpStallLimitVolts\":" + String(currentAdcToVolts(PUMP_STALL_ADC_MAX), 2) + ",";
-  json += "\"pumpStallDisabled\":" + String(PUMP_STALL_ADC_MAX <= 0 ? "true" : "false") + ",";
-  json += "\"fanRunMin\":" + String(FAN_RUN_ADC_MIN) + ",";
-  json += "\"fanRunMinVolts\":" + String(currentAdcToVolts(FAN_RUN_ADC_MIN), 2) + ",";
-  json += "\"fanFloorDisabled\":" + String(FAN_RUN_ADC_MIN <= 0 ? "true" : "false") + ",";
-  json += "\"pumpStalled\":" + String(pumpStalled ? "true" : "false") + ",";
-  // Guarded rather than trusting the subtraction: update12VEnable() runs earlier
-  // in this same loop and clears pumpStalled the moment the hold elapses, so
-  // elapsed is always below the hold here - but an unsigned underflow would show
-  // up as a 49-day countdown in the UI, so clamp rather than rely on it.
-  json += "\"pumpStallRetryRemainingMs\":" + String(pumpStalledRetryMs()) + ",";
-  json += "\"fanStalled\":" + String(fanStalled ? "true" : "false") + ",";
-  json += "\"fan\":" + String(digitalRead(PIN_FAN) == HIGH ? "true" : "false") + ",";
-  json += "\"buzzer\":" + String(digitalRead(PIN_BUZZER) == HIGH ? "true" : "false") + ",";
-  json += "\"buzzerHz\":" + String(buzzerFrequency) + ",";
-  json += "\"buzzerToneActive\":" + String(buzzerToneActive ? "true" : "false") + ",";
-  json += "\"enable12v\":" + String(digitalRead(PIN_12V_EN) == HIGH ? "true" : "false") + ",";
-  json += "\"enable12vHold\":" + String(pumpOffTimerActive ? "true" : "false") + ",";
-  json += "\"compressor\":" + String(digitalRead(PIN_COMPRESSOR) == HIGH ? "true" : "false") + ",";
-  json += "\"fault\":" + String(compressorFault ? "true" : "false") + ",";
-  json += "\"faultReason\":\"" + String(faultReason) + "\",";
-  json += "\"switch1\":" + String(switch1State ? "true" : "false") + ",";
-  json += "\"switch2\":" + String(switch2State ? "true" : "false") + ",";
-  json += "\"switch3\":" + String(switch3State ? "true" : "false") + ",";
-  json += "\"switch4\":" + String(switch4State ? "true" : "false") + ",";
-  // System enable = the external mechanical timer's contact, active low. The
-  // three fields together say whether anything is permitted to run right now,
-  // and if not, how much of the restart window is left.
-  json += "\"systemEnable\":" + String(systemEnableState ? "true" : "false") + ",";
-  json += "\"systemEnableHold\":" + String(systemEnableHoldRemaining() > 0 ? "true" : "false") + ",";
-  json += "\"systemEnableHoldRemainingMs\":" + String(systemEnableHoldRemaining()) + ",";
-  json += "\"testFanActive\":" + String(testFanOverrideActive ? "true" : "false") + ",";
-  json += "\"testBuzzerActive\":" + String(testBuzzerOverrideActive ? "true" : "false") + ",";
-  json += "\"testCompressorActive\":" + String(testCompressorDemandOverrideActive ? "true" : "false") + ",";
-  json += "\"pins\":{";
-  json += "\"capSense\":\""    + String(PIN_CAP_SENSE) + "=ADC"     + "\",";
-  json += "\"capCharge\":\""    + pinLevel(PIN_CAP_CHARGE)          + "\",";
-  json += "\"currentSense\":\"" + String(PIN_ADC_12V) + "=ADC"       + "\",";
-  json += "\"enable12v\":\""    + pinLevel(PIN_12V_EN)               + "\",";
-  json += "\"fan\":\""          + pinLevel(PIN_FAN)                  + "\",";
-  json += "\"buzzer\":\""       + pinLevel(PIN_BUZZER)               + "\",";
-  json += "\"compressor\":\""   + pinLevel(PIN_COMPRESSOR)           + "\",";
-  json += "\"switch1\":\""      + pinLevel(PIN_SWITCH_1)             + "\",";
-  json += "\"switch2\":\""      + pinLevel(PIN_SWITCH_2)             + "\",";
-  json += "\"switch3\":\""      + pinLevel(PIN_SWITCH_3)             + "\",";
-  json += "\"switch4\":\""      + pinLevel(PIN_SWITCH_4)             + "\",";
-  json += "\"systemEnable\":\"" + pinLevel(PIN_SYSTEM_ENABLE)        + "\"";
-  json += "}";
-  json += "}";
+  snprintf(json + n, sizeof(json) - n, "}}");
+  server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", json);
 }
 
-// Manual test endpoints - fan/buzzer are simple direct overrides (non-safety-
-// critical). Compressor test only sets the DEMAND flag; it still has to pass
-// through the full capacitor interlock and the current-sense gate every loop,
-// so this can be used to verify the interlock itself without ever bypassing it.
-void handleTestFan() {
-  String s = server.arg("state");
-  if (s == "on")       { testFanOverrideActive = true;  testFanOverride = true;  }
-  else if (s == "off") { testFanOverrideActive = true;  testFanOverride = false; }
-  else if (s == "auto"){ testFanOverrideActive = false; }
-  server.send(200, "text/plain", "ok");
+// name=pump starts a test, name= (empty) stops whichever is running.
+void handleTest() {
+  String name = server.arg("name");
+  if (name.length() == 0) {
+    activeTest = TEST_NONE;
+    return sendOk();
+  }
+  for (int t = TEST_NONE + 1; t < TEST_COUNT; t++) {
+    if (name != TESTS[t].name) continue;
+    const char *why = testBlockedReason((Test)t);
+    if (why) return sendError(why);
+    activeTest = (Test)t;
+    testStart = millis();
+    DBG("[TEST] %s started\n", TESTS[t].name);
+    return sendOk();
+  }
+  sendError("Unknown test");
 }
 
-void handleTestBuzzer() {
-  String s = server.arg("state");
-  if (s == "on")        { testBuzzerOverrideActive = true;  testBuzzerOverride = true;  }
-  else if (s == "off")  { testBuzzerOverrideActive = true;  testBuzzerOverride = false; }
-  else if (s == "auto") { testBuzzerOverrideActive = false; }
-  server.send(200, "text/plain", "ok");
+void handleSetCapacitor() {
+  float lowV = server.arg("low").toFloat();
+  float highV = server.arg("high").toFloat();
+  int low = toAdc(lowV);
+  int high = toAdc(highV);
+  if (highV > ADC_REF_V) return sendError("The highest voltage the sensor can read is 3.30 V");
+  if (low < CAP_LOW_FLOOR) return sendError("Discharged level must be at least 0.05 V");
+  if (!capLevelsValid(low, high)) return sendError("Charged level must be at least 0.17 V above discharged");
+  capLow = low;
+  capHigh = high;
+  saveInt("capdis", capLow);
+  saveInt("capchg", capHigh);
+  sendOk();
 }
 
-void handleTestCompressor() {
-  String s = server.arg("state");
-  if (s == "on")        { testCompressorDemandOverrideActive = true;  testCompressorDemandOverride = true;  }
-  else if (s == "off")  { testCompressorDemandOverrideActive = true;  testCompressorDemandOverride = false; }
-  else if (s == "auto") { testCompressorDemandOverrideActive = false; }
-  server.send(200, "text/plain", "ok");
-}
-
-// =========================================================================
-// SETTINGS ENDPOINTS
-// Capacitor thresholds are accepted in VOLTS from the UI and converted here,
-// so the conversion happens once, in one place, on the authoritative side.
-// The resulting ADC counts are what the interlock actually uses.
-// =========================================================================
-void handleSetThresholds() {
-  if (!server.hasArg("vdischarged") || !server.hasArg("vcharged")) {
-    server.send(400, "text/plain", "need vdischarged and vcharged");
-    return;
-  }
-
-  int newDischarged = voltsToAdc(server.arg("vdischarged").toFloat());
-  int newCharged    = voltsToAdc(server.arg("vcharged").toFloat());
-
-  // Enforce the hysteresis band. Without this, setting the two thresholds
-  // equal or inverted would let a charged capacitor satisfy the "discharged"
-  // test, and the contacts could close on a charged cap - defeating the whole
-  // interlock. Refuse the change rather than silently clamping.
-  if (newCharged - newDischarged < CAP_THRESHOLD_MIN_GAP) {
-    char msg[96];
-    snprintf(msg, sizeof(msg),
-             "rejected: charged must exceed discharged by at least %d counts (%.2fV)",
-             CAP_THRESHOLD_MIN_GAP, adcToVolts(CAP_THRESHOLD_MIN_GAP));
-    server.send(400, "text/plain", msg);
-    return;
-  }
-
-  CAP_DISCHARGED_ADC_MAX = newDischarged;
-  CAP_CHARGED_ADC_MIN   = newCharged;
-  saveThresholds();
-  server.send(200, "text/plain", "ok");
-}
-
-// 12V rail pump-stall ceiling, accepted in volts. Converted here so the
-// authoritative value the pump logic uses stays in raw ADC counts.
-// 0 is accepted and means "disable the stall cut". That is the calibration
-// escape hatch: with the sense amplifier's gain unknown, a guessed ceiling
-// either trips constantly or never trips, and a pump cut every few seconds
-// cannot be measured at all.
-// 0 is deliberately NOT written to flash. This check cuts a load, so a power
-// cycle must always bring it back armed - the stored value stays at the last
-// real threshold and simply goes unused while the in-memory value is 0.
-void handleSetCurrentLimit() {
-  if (!server.hasArg("volts")) {
-    server.send(400, "text/plain", "need volts");
-    return;
-  }
-  int newLimit = currentVoltsToAdc(server.arg("volts").toFloat());
-  if (newLimit < 0) newLimit = 0;
-  if (newLimit > ADC_FULL_SCALE) newLimit = ADC_FULL_SCALE;
-
-  PUMP_STALL_ADC_MAX = newLimit;
-  if (newLimit == 0) {
-    DBG_PRINTLN("[SETTINGS] pump stall ceiling set to 0, DISABLED for this session; not saved, a reboot re-arms it");
-  } else {
-    // The prefs key stays "adcmax" on purpose: it is the same number as before,
-    // only the thing it means has changed, so existing calibration carries over.
-    prefs.begin("chiller", false);
-    prefs.putInt("adcmax", PUMP_STALL_ADC_MAX);
-    prefs.end();
-  }
-  server.send(200, "text/plain", "ok");
-}
-
-// 12V rail fan running-current floor, accepted in volts. 0 = disabled, and it
-// DOES persist: the fan check only raises a fault, it never cuts a load, and 0
-// is its shipped default because the amplifier's offset has not been measured.
-void handleSetFanFloor() {
-  if (!server.hasArg("volts")) {
-    server.send(400, "text/plain", "need volts");
-    return;
-  }
-  int newFloor = currentVoltsToAdc(server.arg("volts").toFloat());
-  if (newFloor < 0) newFloor = 0;
-  if (newFloor > ADC_FULL_SCALE) newFloor = ADC_FULL_SCALE;
-
-  FAN_RUN_ADC_MIN = newFloor;
-  prefs.begin("chiller", false);
-  prefs.putInt("fanmin", FAN_RUN_ADC_MIN);
-  prefs.end();
-  if (newFloor == 0) {
-    DBG_PRINTLN("[SETTINGS] fan running-current floor set to 0, check disabled");
-  }
-  server.send(200, "text/plain", "ok");
-}
-
-// Clear the 12V peak hold so the next measurement starts from a clean capture.
-void handleCalReset() {
-  resetCurrentAdcCapture();
-  DBG_PRINTLN("[CAL] 12V peak hold cleared");
-  server.send(200, "text/plain", "ok");
+// 0 turns the cutoff off for calibration. It is not saved, so a restart always
+// brings the protection back.
+void handleSetPumpLimit() {
+  String v = server.arg("volts");
+  if (v.length() == 0) return sendError("Enter a voltage");
+  float volts = v.toFloat();
+  if (volts < 0 || volts > ADC_REF_V) return sendError("Enter a value from 0 to 3.30 V");
+  pumpLimit = toAdc(volts);
+  if (pumpLimit > 0) saveInt("adcmax", pumpLimit);
+  sendOk();
 }
 
 void handleSetBuzzer() {
-  if (server.hasArg("hz")) {
-    int hz = server.arg("hz").toInt();
-    if (hz < BUZZER_FREQ_MIN || hz > BUZZER_FREQ_MAX) {
-      char msg[80];
-      snprintf(msg, sizeof(msg), "rejected: hz must be %d-%d", BUZZER_FREQ_MIN, BUZZER_FREQ_MAX);
-      server.send(400, "text/plain", msg);
-      return;
+  int hz = server.arg("hz").toInt();
+  if (hz < BUZZER_HZ_MIN || hz > BUZZER_HZ_MAX) return sendError("Enter a pitch from 100 to 8000 Hz");
+  buzzerHz = hz;
+  saveInt("buzzerhz", buzzerHz);
+  if (toneOn) tone(PIN_BUZZER, buzzerHz);
+  sendOk();
+}
+
+// ================================== WIFI =================================
+// Polled from loop(), never blocks. If the saved network cannot be reached the
+// "chiller" access point comes up, and the saved network keeps being retried.
+const char *HOSTNAME = "chiller";
+const unsigned long WIFI_TIMEOUT_MS = 10000;
+const unsigned long WIFI_RETRY_MS = 3000;
+
+void startWifi() {
+  wifiAttemptAt = millis();
+  wifiPhase = WIFI_CONNECTING;
+  WiFi.mode(apMode ? WIFI_AP_STA : WIFI_STA);
+  WiFi.setHostname(HOSTNAME);
+  WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);   // right after begin()
+  DBG("[WIFI] connecting\n");
+}
+
+void startAccessPoint() {
+  apMode = true;
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(HOSTNAME);
+  dnsServer.start(53, "*", WiFi.softAPIP());
+  server.begin();
+  DBG("[WIFI] access point up at %s\n", WiFi.softAPIP().toString().c_str());
+}
+
+void onWifiConnected() {
+  wifiPhase = WIFI_UP;
+  wifiAttemptAt = millis();
+  if (apMode) {
+    dnsServer.stop();
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_STA);
+    apMode = false;
+  }
+  server.begin();
+  if (!otaReady) {
+    otaReady = true;
+    ArduinoOTA.setHostname(HOSTNAME);   // also starts mDNS: chiller.local
+    ArduinoOTA.begin();
+    MDNS.addService("http", "tcp", 80);
+  }
+  DBG("[WIFI] connected, http://%s/\n", WiFi.localIP().toString().c_str());
+}
+
+void serviceWifi() {
+  if (wifiReconnectRequested) {
+    wifiReconnectRequested = false;
+    startWifi();
+    return;
+  }
+  bool connected = WiFi.status() == WL_CONNECTED;
+  if (connected) {
+    if (wifiPhase != WIFI_UP) onWifiConnected();
+  } else if (wifiPhase == WIFI_CONNECTING) {
+    if (millis() - wifiAttemptAt >= WIFI_TIMEOUT_MS) {
+      wifiPhase = WIFI_WAITING;
+      if (!apMode) startAccessPoint();
     }
-    buzzerFrequency = hz;
-    // Re-issue the tone if one is currently running, so the new frequency
-    // takes effect immediately rather than at the next on/off transition.
-    if (buzzerToneActive) {
-      noTone(PIN_BUZZER);
-      tone(PIN_BUZZER, buzzerFrequency);
-    }
-    saveBuzzerFrequency();
-  }
-  server.send(200, "text/plain", "ok");
-}
-
-// =========================================================================
-// FLASH-PERSISTED SETTINGS
-// =========================================================================
-void loadSettings() {
-  prefs.begin("chiller", false);
-  cfgSsid = prefs.getString("ssid", MYSSIDIOT);
-  cfgPass = prefs.getString("pass", MYPSKIOT);
-  PUMP_STALL_ADC_MAX = prefs.getInt("adcmax", PUMP_STALL_ADC_MAX);
-  FAN_RUN_ADC_MIN    = prefs.getInt("fanmin", FAN_RUN_ADC_MIN);
-  CAP_DISCHARGED_ADC_MAX  = prefs.getInt("capdis", CAP_DISCHARGED_ADC_MAX);
-  CAP_CHARGED_ADC_MIN    = prefs.getInt("capchg", CAP_CHARGED_ADC_MIN);
-  buzzerFrequency        = prefs.getInt("buzzerhz", buzzerFrequency);
-  prefs.end();
-
-  // A corrupted or hand-edited flash value must not be able to collapse the
-  // hysteresis band, so re-assert the band here as well as on write.
-  if (CAP_CHARGED_ADC_MIN - CAP_DISCHARGED_ADC_MAX < CAP_THRESHOLD_MIN_GAP) {
-    DBG_PRINTLN("[SETTINGS] stored capacitor thresholds violate the hysteresis band, reverting to defaults");
-    CAP_DISCHARGED_ADC_MAX = 500;
-    CAP_CHARGED_ADC_MIN   = 3000;
-  }
-  if (buzzerFrequency < BUZZER_FREQ_MIN || buzzerFrequency > BUZZER_FREQ_MAX) {
-    buzzerFrequency = 2000;
-  }
-
-  // Backstop for the "0 disables the stall cut" rule. handleSetCurrentLimit()
-  // never writes 0, so this should be unreachable, but a hand-edited or
-  // truncated flash value must not be able to leave the pump unprotected.
-  if (PUMP_STALL_ADC_MAX <= 0) {
-    DBG_PRINTLN("[SETTINGS] stored pump stall ceiling was 0 or negative, re-arming it to the default");
-    PUMP_STALL_ADC_MAX = 500;
-  }
-  if (PUMP_STALL_ADC_MAX > ADC_FULL_SCALE) PUMP_STALL_ADC_MAX = ADC_FULL_SCALE;
-  if (FAN_RUN_ADC_MIN < 0 || FAN_RUN_ADC_MIN > ADC_FULL_SCALE) {
-    DBG_PRINTLN("[SETTINGS] stored fan floor out of range, reverting to disabled");
-    FAN_RUN_ADC_MIN = 0;
+  } else if (millis() - wifiAttemptAt >= WIFI_RETRY_MS) {
+    startWifi();
   }
 }
 
-void saveThresholds() {
+void handleSaveWifi() {
+  String ssid = server.arg("ssid");
+  if (ssid.length() == 0) return sendError("Enter a network name");
+  wifiSsid = ssid;
+  wifiPass = server.arg("pass");
   prefs.begin("chiller", false);
-  prefs.putInt("capdis", CAP_DISCHARGED_ADC_MAX);
-  prefs.putInt("capchg", CAP_CHARGED_ADC_MIN);
+  prefs.putString("ssid", wifiSsid);
+  prefs.putString("pass", wifiPass);
   prefs.end();
-}
-
-void saveBuzzerFrequency() {
-  prefs.begin("chiller", false);
-  prefs.putInt("buzzerhz", buzzerFrequency);
-  prefs.end();
-}
-
-void saveSettings(const String &ssid, const String &pass) {
-  prefs.begin("chiller", false);
-  prefs.putString("ssid", ssid);
-  prefs.putString("pass", pass);
-  prefs.end();
-  cfgSsid = ssid;
-  cfgPass = pass;
+  server.send(200, "text/html", PAGE_WIFI_SAVED);
+  wifiReconnectRequested = true;        // on the next loop, after this reply is sent
 }
