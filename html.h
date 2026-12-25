@@ -291,8 +291,9 @@ function rowText(id, s) {
   if (id === 'charge') return (s.charge ? 'On, ' : 'Off, ') + volts(s.capV);
   if (id === '5v') return 'Pin held high';
   if (id === 'lights') {
+    if (s.selected !== s.mode) return 'Full brightness';
     if (s.fault || s.pumpTripped) return 'Blinking for a fault';
-    return s.selected && (s.selected !== s.mode || !(s.pump || s.compressor)) ? 'Pulsing' : 'Breathing';
+    return s.mode && !(s.pump || s.compressor) ? 'Pulsing' : 'Breathing';
   }
   return s[id] ? 'On' : 'Off';
 }
