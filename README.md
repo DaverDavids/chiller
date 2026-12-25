@@ -16,16 +16,17 @@ happening and tests each output.
 
 What happens when the switch moves:
 
-1. **Straight away:** a click, and the lights flash fast.
+1. **Straight away:** a click, and the lights blink fast.
 2. **2 seconds later** (`MODE_DELAY_MS`): the outputs change, with a beep. The
    compressor contacts close once the capacitor has charged.
 
 | Lights | Meaning |
 |---|---|
-| dark | off |
-| flashing fast | position selected, outputs about to change |
-| flashing once a second | running |
-| a short blip every 2 seconds | selected but cannot run (timer off, or a fault) |
+| breathing slowly | normal, running or off |
+| blinking fast for 2 seconds | switch moved, outputs about to change |
+| 3 quick blinks every 10 seconds | selected but cannot run (timer off, or a fault) |
+
+The breathing pace is set on the web page.
 
 | Beep | Meaning |
 |---|---|
@@ -81,7 +82,8 @@ Open `http://chiller.local/` or the device IP.
   through every compressor lockout.
 - **Capacitor voltage:** the live voltage and the two levels, saved in flash.
 - **Setup and diagnostics:** charge the capacitor (compressor contacts stay open,
-  no timer needed) and time how long it takes to drain. Also pump current cutoff, beep pitch, last fault, last
+  no timer needed) and time how long it takes to drain. Also pump current cutoff,
+  light breathing pace, beep pitch, last fault, last
   restart and WiFi.
 
 If the saved network cannot be reached, the device opens an access point named
