@@ -40,13 +40,18 @@ What happens when the switch moves:
   opens during a run, whatever is already running carries on for 2 minutes so the
   timer can be wound up again. Moving the switch restarts those 2 minutes. This
   never starts a load that is off.
-- **Capacitor.** The compressor contacts close only after the capacitor has been
-  seen drained (at or below the lower level for a full second) and then charged
-  (at or above the upper level). The drain is the rest period between compressor
-  runs, so there is no separate timer. A lower drained level makes the rest longer.
-- **Capacitor fault.** If it does not charge within 30 seconds, the compressor is
-  stopped and the fault stays until the switch is turned to Off or it is cleared
-  on the web page, and for at least 5 seconds. The last fault stays listed under
+- **Capacitor.** It is always charging while the pump or the compressor runs, and
+  neither can start until it has been seen drained (at or below the lower level
+  for a full second). The compressor contacts also wait for it to charge to the
+  upper level. The drain is the rest period between runs, so there is no separate
+  timer. A lower drained level makes the rest longer.
+- **Switching while running.** What is already running and still wanted keeps
+  running: Both to Pump, or Both to Chiller. If the new position adds something,
+  everything stops, the capacitor drains, and it all starts together: Pump to
+  Both, Chiller to Both, Pump to Chiller, Chiller to Pump.
+- **Capacitor fault.** If it does not charge within 30 seconds, the pump and
+  compressor are stopped. The fault stays until the switch is turned to Off or it
+  is cleared on the web page, and for at least 5 seconds. The last fault stays listed under
   Setup and diagnostics until a restart.
 - **Slow drain.** Not a fault. The start waits, and the page says so after 10
   seconds.
@@ -55,12 +60,14 @@ What happens when the switch moves:
   resumes the same run.
 - **Condenser fan.** Always on while the compressor is on.
 - **Pump current.** A 12 V reading above the cutoff stops the pump on the same
-  loop, and it is tried again after 5 clean seconds. The compressor keeps running.
+  loop. It is tried again after 5 clean seconds and a drained capacitor. In Both
+  the compressor keeps running, so the pump stays off until the next start, or
+  until the switch is moved to another position and back.
 - **Two switch positions at once.** Treated as Off, and reported as a wiring
   problem.
 
-`updateCompressor()` is the only function that writes the charge and compressor
-pins. Do not write them anywhere else.
+`updatePumpAndCompressor()` is the only function that writes the charge, compressor
+and pump pins. Do not write them anywhere else.
 
 ## Web page
 

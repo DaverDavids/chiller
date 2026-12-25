@@ -13,9 +13,9 @@
   away. The outputs follow MODE_DELAY_MS later, with a longer beep.
 
   loop() reads top to bottom: inputs -> mode -> lockouts -> outputs -> network.
-  Each output pin is written in exactly one place. The capacitor charge and
-  compressor pins are written ONLY in updateCompressor(); do not add another
-  digitalWrite() on either of them.
+  Each output pin is written in exactly one place. The capacitor charge,
+  compressor and pump pins are written ONLY in updatePumpAndCompressor(); do not
+  add another digitalWrite() on any of them.
 
   Needs ESP32 Arduino core 3.x.
 */
@@ -163,7 +163,10 @@ bool charging = false;               // charge output is on
 bool toneOn = false;
 bool ledOn = false;
 
-// Compressor
+// Pump and compressor cycle, see updatePumpAndCompressor()
+bool cycleActive = false;            // pump or compressor in use, so the capacitor is charging
+bool cycleCharged = false;           // the capacitor has been seen charged in this cycle
+bool capDrained = false;             // rested: a cycle may start
 CompressorPhase compPhase = COMP_IDLE;
 unsigned long chargeStart = 0;
 unsigned long runStart = 0;
@@ -178,7 +181,7 @@ unsigned long drainTimingStart = 0;
 int drainFromAdc = 0;                // reading when charging stopped
 unsigned long lastDrainMs = 0;
 
-// Compressor fault: latched until cleared on purpose
+// Capacitor fault, stops the pump and the compressor: latched until cleared on purpose
 bool fault = false;
 bool faultClearRequested = false;
 unsigned long faultAt = 0;
@@ -187,6 +190,7 @@ char faultText[96] = "";             // kept after clearing, so the page can sti
 // Pump overcurrent
 bool pumpTripped = false;
 unsigned long pumpTripAt = 0;        // last overcurrent sample
+bool pumpSitsOut = false;            // tripped: stays off for the rest of this cycle
 int pumpTripAdc = 0;                 // reading that caused the last trip
 unsigned int pumpTripCount = 0;
 
@@ -249,9 +253,8 @@ void loop() {
   updateDemand();
 
   updateFaultReset();
-  updateCompressor();
+  updatePumpAndCompressor();
   updateFan();
-  updatePump();
   digitalWrite(PIN_5V, activeTest == TEST_5V ? LOW : HIGH);
 
   updateBuzzer();
@@ -342,7 +345,7 @@ void updateMode() {
 }
 
 // Turns mode or test into demand for the pump and the compressor. Demand is
-// only a request: updatePump() and updateCompressor() apply their own lockouts.
+// only a request: updatePumpAndCompressor() applies the lockouts.
 void updateDemand() {
   bool pump = currentMode == MODE_PUMP || currentMode == MODE_BOTH || activeTest == TEST_PUMP;
   bool compressor = currentMode == MODE_CHILLER || currentMode == MODE_BOTH || activeTest == TEST_COMPRESSOR;
@@ -353,7 +356,7 @@ void updateDemand() {
   // Beep when a mode takes effect, or when the timer lets a waiting mode start.
   static Mode lastMode = MODE_OFF;
   static bool lastAble = false;
-  bool able = currentMode != MODE_OFF && (wantPump || (wantCompressor && !fault));
+  bool able = currentMode != MODE_OFF && !fault && (wantPump || wantCompressor);
   if (currentMode != lastMode) {
     if (currentMode == MODE_OFF) beep(1, BEEP_SHORT_MS);
     else if (able)               beep(1, BEEP_LONG_MS);
@@ -370,8 +373,9 @@ void updateDemand() {
 const char *testBlockedReason(Test t) {
   if (switchFault || selectedMode != MODE_OFF || currentMode != MODE_OFF) return "Turn the switch to Off first";
   if (TESTS[t].needsTimer && !timerOn) return "Wind the timer first";
-  if ((t == TEST_COMPRESSOR || t == TEST_CHARGE) && fault) return "Clear the fault first";
+  if ((t == TEST_PUMP || t == TEST_COMPRESSOR || t == TEST_CHARGE) && fault) return "Clear the fault first";
   if (t == TEST_CHARGE && compPhase != COMP_IDLE && activeTest != TEST_CHARGE) return "Compressor is still stopping";
+  if (t == TEST_PUMP && activeTest != TEST_PUMP && !capDrained) return "Capacitor is still draining";
   return nullptr;
 }
 
@@ -384,7 +388,7 @@ void updateTest() {
   }
 }
 
-// =============================== COMPRESSOR ==============================
+// =========================== PUMP AND COMPRESSOR =========================
 void raiseFault() {
   fault = true;
   faultClearRequested = false;
@@ -423,69 +427,87 @@ bool updateDrain() {
   return drained;
 }
 
-// The start lockout, and the only writer of the charge and compressor pins:
+// The start lockout, and the only writer of the charge, compressor and pump pins.
 //
-//   IDLE      leaves only when the capacitor has read discharged (<= capLow)
-//             for DRAINED_STEADY_MS with the charge output off
-//   CHARGING  closes the contacts only when it is seen charged (>= capHigh),
-//             and faults if that takes longer than CHARGE_TIMEOUT_MS
-//   RUNNING   holds the contacts for the minimum run time and the off-delay
+// The pump and the compressor share one capacitor, so they share one cycle:
 //
-// The drain is the compressor's rest period: every stop leaves the capacitor
-// charged, and there is no other way back to CHARGING. It also survives a reboot,
-// because the charge is in the capacitor and not in memory.
+//   REST   both off, charge output off. A cycle starts only when the capacitor
+//          has read discharged (<= capLow) for DRAINED_STEADY_MS.
+//   CYCLE  charge output on for as long as the pump or the compressor is in use.
+//          The pump runs from the start of the cycle. The compressor contacts
+//          close once the capacitor is seen charged (>= capHigh), and are held
+//          for the minimum run time and the off-delay. If the capacitor is not
+//          charged within CHARGE_TIMEOUT_MS, everything stops with a fault.
+//
+// Nothing can join a cycle that is already going, because the capacitor is
+// charged by then. If the switch asks for something that is not in this cycle,
+// the cycle is ended, the capacitor drains, and everything wanted starts together.
+//
+// The drain is the rest period: every cycle leaves the capacitor charged, and
+// there is no other way to start. It also survives a reboot, because the charge
+// is in the capacitor and not in memory.
 //
 // A capacitor that is slow to drain is not a fault. It cannot do any harm while
-// the contacts are open, so the start just waits for it.
-void updateCompressor() {
-  bool drained = updateDrain();
+// everything is off, so the start just waits for it.
+void updatePumpAndCompressor() {
+  capDrained = updateDrain();
+  updatePumpCutoff();
+
+  bool runPump = pumpOn && wantPump && !pumpTripped && !fault;
   bool closeContacts = false;
-  bool chargeCap = false;
   bool wait = false;
 
   if (fault) {
     compPhase = COMP_IDLE;
-  } else if (compPhase == COMP_IDLE) {
-    if (wantCompressor) {
-      if (drained) {
-        compPhase = COMP_CHARGING;
+  } else if (!cycleActive) {
+    bool startPump = wantPump && !pumpTripped;
+    if (startPump || wantCompressor) {
+      if (capDrained) {
+        cycleActive = true;
+        cycleCharged = false;
         chargeStart = millis();
+        runPump = startPump;
+        pumpSitsOut = wantPump && pumpTripped;
+        if (wantCompressor) compPhase = COMP_CHARGING;
       } else {
         wait = true;
       }
-    } else if (activeTest == TEST_CHARGE) {
-      chargeCap = true;              // charge only, the contacts stay open
     }
-  } else if (compPhase == COMP_CHARGING) {
-    if (!wantCompressor) {
-      compPhase = COMP_IDLE;
-    } else if (millis() - chargeStart >= CHARGE_TIMEOUT_MS) {
+  } else {
+    if (capAdc >= capHigh) cycleCharged = true;
+
+    // Something wanted that is not in this cycle: end it and start over.
+    bool pumpMissing = wantPump && !pumpOn && !pumpTripped && !pumpSitsOut;
+    bool compressorMissing = wantCompressor && compPhase == COMP_IDLE;
+    bool startOver = pumpMissing || compressorMissing;
+    bool keepCompressor = wantCompressor && !startOver;
+    if (startOver) runPump = false;
+
+    if (!cycleCharged && millis() - chargeStart >= CHARGE_TIMEOUT_MS) {
+      runPump = false;
       compPhase = COMP_IDLE;
       raiseFault();
-    } else {
-      chargeCap = true;
-      if (capAdc >= capHigh) {
+    } else if (compPhase == COMP_CHARGING) {
+      if (!keepCompressor) {
+        compPhase = COMP_IDLE;
+      } else if (cycleCharged) {
         compPhase = COMP_RUNNING;
         runStart = millis();
         stopping = false;
         closeContacts = true;
       }
-    }
-  } else {
-    if (wantCompressor) {
-      stopping = false;
-    } else if (!stopping) {
-      stopping = true;
-      stopStart = millis();
-    }
-    bool mayStop = stopping &&
-                   millis() - runStart >= COMPRESSOR_MIN_RUN_MS &&
-                   millis() - stopStart >= COMPRESSOR_OFF_DELAY_MS;
-    if (mayStop) {
-      compPhase = COMP_IDLE;
-    } else {
-      closeContacts = true;
-      chargeCap = true;
+    } else if (compPhase == COMP_RUNNING) {
+      if (keepCompressor) {
+        stopping = false;
+      } else if (!stopping) {
+        stopping = true;
+        stopStart = millis();
+      }
+      bool mayStop = stopping &&
+                     millis() - runStart >= COMPRESSOR_MIN_RUN_MS &&
+                     millis() - stopStart >= COMPRESSOR_OFF_DELAY_MS;
+      if (mayStop) compPhase = COMP_IDLE;
+      else closeContacts = true;
     }
   }
   if (compPhase != COMP_RUNNING) stopping = false;
@@ -493,38 +515,44 @@ void updateCompressor() {
   if (wait && !draining) drainStart = millis();
   draining = wait;
 
-  digitalWrite(PIN_COMPRESSOR, closeContacts ? HIGH : LOW);
+  // Charging follows from what is on, so neither load can run without it.
+  cycleActive = runPump || compPhase != COMP_IDLE;
+  bool chargeCap = cycleActive || (activeTest == TEST_CHARGE && !fault);
+
   digitalWrite(PIN_CAP_CHARGE, chargeCap ? HIGH : LOW);
-  compressorOn = closeContacts;
+  digitalWrite(PIN_COMPRESSOR, closeContacts ? HIGH : LOW);
+  digitalWrite(PIN_PUMP, runPump ? HIGH : LOW);
   charging = chargeCap;
+  compressorOn = closeContacts;
+  pumpOn = runPump;
 }
 
-// The condenser fan always runs with the compressor. A test can only add to that.
-void updateFan() {
-  fanOn = compressorOn || activeTest == TEST_FAN;
-  digitalWrite(PIN_FAN, fanOn ? HIGH : LOW);
-}
-
-// ================================== PUMP =================================
 // Too much rail current cuts the pump on the same loop. It is tried again once
-// the rail has been clean for PUMP_RETRY_MS. The compressor is not affected.
-void updatePump() {
+// the rail has been clean for PUMP_RETRY_MS and the capacitor has drained. If the
+// compressor is running it is not disturbed: the pump sits out that cycle, or
+// until the switch asks for the pump again.
+void updatePumpCutoff() {
   bool over = pumpLimit > 0 && railAdc > pumpLimit;
 
-  if (over && (wantPump || pumpTripped)) {
+  if (over && (pumpOn || pumpTripped)) {
     if (!pumpTripped) {
       pumpTripped = true;
       pumpTripCount++;
       pumpTripAdc = railAdc;
       DBG("[PUMP] overcurrent, adc %d > %d\n", railAdc, pumpLimit);
     }
+    if (pumpOn) pumpSitsOut = true;
     pumpTripAt = millis();
   } else if (pumpTripped && millis() - pumpTripAt >= PUMP_RETRY_MS) {
     pumpTripped = false;
   }
+  if (!wantPump || !cycleActive) pumpSitsOut = false;
+}
 
-  pumpOn = wantPump && !pumpTripped;
-  digitalWrite(PIN_PUMP, pumpOn ? HIGH : LOW);
+// The condenser fan always runs with the compressor. A test can only add to that.
+void updateFan() {
+  fanOn = compressorOn || activeTest == TEST_FAN;
+  digitalWrite(PIN_FAN, fanOn ? HIGH : LOW);
 }
 
 // ============================ BUZZER AND LIGHTS ==========================
@@ -560,7 +588,7 @@ void updateLights() {
   } else if (currentMode != selectedMode) {
     lit = ((now - selectedAt) / LED_SELECTED_MS) % 2 == 0;  // lit from the first moment
   } else if (currentMode != MODE_OFF) {
-    bool running = (wantPump && !pumpTripped) || (wantCompressor && !fault);
+    bool running = !fault && ((wantPump && !pumpTripped) || wantCompressor);
     lit = running ? (now / LED_ON_MS) % 2 == 0
                   : now % LED_BLOCKED_MS < LED_SELECTED_MS;
   }
@@ -662,7 +690,7 @@ void handleStatus() {
     "\"drainMs\":%lu,\"lastDrainMs\":%lu,\"drainFromV\":%.2f,"
     "\"capV\":%.2f,\"capAdc\":%d,\"capLowV\":%.2f,\"capHighV\":%.2f,"
     "\"fault\":%s,\"faultText\":\"%s\",\"faultClearing\":%s,\"faultAgoMs\":%lu,"
-    "\"pumpTripped\":%s,\"pumpRetryMs\":%lu,\"pumpTrips\":%u,\"pumpTripV\":%.2f,"
+    "\"pumpTripped\":%s,\"pumpSitsOut\":%s,\"pumpRetryMs\":%lu,\"pumpTrips\":%u,\"pumpTripV\":%.2f,"
     "\"pumpLimitV\":%.2f,\"railV\":%.2f,\"railAdc\":%d,\"railPeakV\":%.2f,"
     "\"buzzerHz\":%d,\"uptimeMs\":%lu,\"reset\":\"%s\","
     "\"test\":\"%s\",\"testMs\":%lu,\"blocked\":{",
@@ -677,7 +705,7 @@ void handleStatus() {
     drainTiming && !charging ? now - drainTimingStart : 0UL, lastDrainMs, toVolts(drainFromAdc),
     toVolts(capAdc), capAdc, toVolts(capLow), toVolts(capHigh),
     yn(fault), faultText, yn(faultClearRequested), faultText[0] ? now - faultAt : 0UL,
-    yn(pumpTripped), msLeft(pumpTripped, pumpTripAt, PUMP_RETRY_MS), pumpTripCount, toVolts(pumpTripAdc),
+    yn(pumpTripped), yn(pumpSitsOut), msLeft(pumpTripped, pumpTripAt, PUMP_RETRY_MS), pumpTripCount, toVolts(pumpTripAdc),
     toVolts(pumpLimit), toVolts(railAdc), railAdc, toVolts(railPeak),
     buzzerHz, now, resetReason(),
     TESTS[activeTest].name, msLeft(activeTest != TEST_NONE, testStart, TESTS[activeTest].durationMs));
@@ -719,6 +747,8 @@ void handleSetCapacitor() {
   if (highV > ADC_REF_V) return sendError("The highest voltage the sensor can read is 3.30 V");
   if (low < CAP_LOW_FLOOR) return sendError("Discharged level must be at least 0.05 V");
   if (!capLevelsValid(low, high)) return sendError("Charged level must be at least 0.17 V above discharged");
+  // Raising the drained level during a run would cut the rest that follows it.
+  if (cycleActive) return sendError("Stop the pump and compressor first");
   capLow = low;
   capHigh = high;
   saveInt("capdis", capLow);
