@@ -2,7 +2,7 @@
 
 ESP32-C3 Super Mini firmware (Arduino IDE) for an HVAC chiller controller:
 compressor + pump control with a hysteretic capacitor charge interlock, a
-4-position mode switch, addressable status LEDs, WiFi with captive-portal
+4-position mode switch, flashing red status LEDs, WiFi with captive-portal
 fallback, OTA updates, mDNS, flash-persisted settings, and a web UI for live
 status and manual function testing.
 
@@ -16,13 +16,13 @@ status and manual function testing.
 | 3    | Switch position 3 - chiller only, active low | n/a |
 | 4    | System enable (external mechanical timer) | n/a |
 | 5    | Condenser fan - follows compressor     | LOW |
-| 6    | Buzzer output                         | LOW |
+| 6    | Compressor output                     | LOW |
 | 7    | 12V enable output (PUMP ONLY)          | LOW |
-| 8    | Compressor output                     | LOW |
+| 8    | Buzzer output                         | LOW |
 | 9    | 5V enable output                      | HIGH |
 | 10   | Switch position 4 - pump + chiller, active low | n/a |
 | 20   | Switch position 2 - pump only, active low | n/a |
-| 21   | Addressable status LED data           | n/a |
+| 21   | Red status LEDs (PWM)                 | LOW |
 | n/a  | Switch position 1 - OFF, **not wired** | n/a |
 
 `PIN_SWITCH_1` is set to `-1`. Any negative pin reads permanently inactive and
@@ -30,9 +30,8 @@ is skipped in `pinMode()`, so position 1 can never be selected until a real pin
 is assigned. `MODE_OFF` is still reachable through the fail-safe path in
 `getSwitchMode()` (zero or more than one position reading active).
 
-GPIO21 was previously the hardware UART0 TX pin on most supermini boards, so
-Serial debug has to run over the native USB port (GPIO18/19) with the LED data
-line on 21.
+GPIO21 is the hardware UART0 TX pin, so the LEDs may flicker briefly at boot and
+Serial debug has to run over the native USB port (GPIO18/19).
 
 ## System enable (external mechanical timer, GPIO4)
 
@@ -128,8 +127,7 @@ on unexpectedly.
 - A short click (`BUZZER_POSITION_CLICK_MS`, 40ms) the instant a new switch
   position is accepted.
 - A longer buzz (`BUZZER_MODE_START_MS`, 500ms) when the mode actually takes
-  effect, at the end of the `MODE_SWITCH_DELAY_MS` wipe - the same tick the last
-  LED lights up. A click will not interrupt a start buzz already playing.
+  effect, at the end of the `MODE_SWITCH_DELAY_MS` hold. A click will not interrupt a start buzz already playing.
 
 Both are one-shot and non-blocking, armed as a start time plus a duration.
 
@@ -167,7 +165,7 @@ reaches the compressor without passing through it. `runStateMachine()` only
 latches/clears the fault and projects the phase into the `STATE_*` value used
 for the LEDs, web UI and debug output.
 
-Do not add any other `digitalWrite()` calls on GPIO1 or GPIO8 anywhere else in
+Do not add any other `digitalWrite()` calls on GPIO1 or GPIO6 anywhere else in
 the sketch - all control must go through `updateCompressorInterlock()`. The
 12V enable output (GPIO7) is written in exactly one place, `update12VEnable()`.
 
@@ -183,7 +181,7 @@ The C3 datasheet boot table requires:
 | Pin | Used as | Requirement at reset |
 |-----|---------|----------------------|
 | GPIO2 | `PIN_ADC_12V` (12V current sense) | must read **1** for *both* SPI boot and download boot |
-| GPIO8 | `PIN_COMPRESSOR` | "don't care" for SPI boot, so driving it LOW at boot is safe |
+| GPIO8 | `PIN_BUZZER` | "don't care" for SPI boot, so driving it LOW at boot is safe |
 | GPIO9 | `PIN_5V_EN` | **1** for SPI boot; **0** forces UART download mode |
 
 Two things to check on the bench, with the circuits actually attached, on a
@@ -199,7 +197,7 @@ real cold power-cycle (brownout/reset is also a strapping sample point):
    on that MOSFET/relay gate net), or the chip drops into UART download mode
    instead of booting. `PIN_5V_EN` defaulting HIGH is the correct direction.
    Note the SuperMini's BOOT button pulls GPIO9 to ground, and that board's
-   onboard status LED sits on GPIO8 (active low), so the compressor output
+   onboard status LED sits on GPIO8 (active low), so the buzzer output
    will mirror onto that LED.
 
 ### The 12V enable is the pump, not the rail
@@ -256,8 +254,7 @@ non-blocking and armed as a start time plus a duration:
 | Mode start | `BUZZER_MODE_START_MS` (500 ms) | the mode actually takes effect |
 
 The click lands the moment a debounced position change is accepted. The start
-buzz lands at the **end** of the `MODE_SWITCH_DELAY_MS` wipe, on the same tick
-the last LED lights up, so it acknowledges the mode actually starting rather than
+buzz lands at the **end** of the `MODE_SWITCH_DELAY_MS` hold, so it acknowledges the mode actually starting rather than
 the switch being touched. A click will not interrupt a start buzz that is already
 playing - the longer, more meaningful sound finishes rather than being chopped up
 by contact noise.
@@ -552,54 +549,23 @@ Yes - two of them, and they are different in kind.
 
 ## Status LEDs
 
-`LED_COUNT` WS2812Bs joined end to end into a **ring**, with one animation per
-mode:
+Plain red LEDs, all driven together from one PWM output on GPIO21 (HIGH = lit).
+Drive them through a transistor or MOSFET unless it is a single small LED with a
+series resistor.
 
-| Mode | Animation |
+| Condition | LEDs |
 |---|---|
-| Off (position 1) | black |
-| Pump only | a red chase stepping slowly around the ring, with a short tail fading out behind the head |
-| Chiller only | blueish shades twinkling back and forth around the ring |
-| Both | the twinkle and the chase at the same time, mixed additively so the overlap goes magenta |
+| Off | dark |
+| Pump, chiller or both | flashing, 500 ms on / 500 ms off |
+| Mode change pending (`MODE_SWITCH_DELAY_MS`) | flashing fast, 100 ms on / 100 ms off |
 
-Both patterns are written to close on themselves, because the strip is a circle:
-the twinkle carries a whole number of crests around the loop, and the chase
-measures distance backwards so its tail wraps behind its head rather than
-running off the end.
+Brightness and flash times are `LED_BRIGHTNESS`, `LED_FLASH_MS` and
+`LED_FLASH_PENDING_MS` in `chiller.ino`. The LEDs show the selected mode, not
+faults: a latched fault is reported in the web UI, on `/status` and in the
+serial log.
 
-Every knob that decides how the ring looks - crest count, sweep time, chase
-step, brightnesses, tail length and the dim/bright colour of each pattern - is
-in a single tunables block next to `LED_COUNT` in `chiller.ino`, so the pattern
-can be dialled in without reading the renderer.
-
-### The wipe on a mode change
-
-A mode change is not instantaneous visually either. The ring spends exactly the
-same `MODE_SWITCH_DELAY_MS` window switching over from LED 0 upwards, showing
-the animation that is *about to* take effect. The last LED switches on the same
-tick the mode becomes current, so the animation is never caught half-revealed.
-
-LEDs the wipe has not reached yet still show the mode being **replaced**, not
-black. One rule then covers both directions: filling up from off reveals the new
-animation LED by LED, and going to off - whose animation is black - extinguishes
-the old animation LED by LED instead of blanking the whole ring in one step.
-
-### State is no longer shown on the ring
-
-The ring now shows *mode*, not machine *state*. The old scheme signalled the
-fault latch (flashing red) and precharge (yellow) with strip-wide colours; both
-were dropped, because the mode animations now own the ring and a chiller-only
-twinkle is a better read of "the chiller is selected" than a fixed colour was.
-**A latched fault is therefore no longer visible on the LEDs** - it is still
-reported in the web UI, on `/status`, and in the serial log. If you want the
-fault back on the ring, the clean way is to overlay it in `updateStatusLeds()`
-rather than fold it into the mode patterns, so the wipe is not disturbed.
-
-`updateStatusLeds()` only redraws on `LED_FRAME_INTERVAL_MS` (30 ms) or when the
-wipe gains an LED, because `statusLeds.show()` is the one blocking call on an
-otherwise non-blocking loop and there is no point pushing an identical frame to
-the strip. `updateStatusLeds()` reads the mode state only; it drives no output
-pin and cannot reach the pump or the compressor.
+The PWM uses `ledcAttachChannel()`, which needs ESP32 Arduino core 3.x. It is
+pinned to LEDC channel 4 so it never shares a timer with the buzzer's `tone()`.
 
 ## Web UI
 
@@ -616,12 +582,11 @@ active it is in the failsafe-OFF state, so the needle greys out and the panel
 reads `none / failsafe OFF` - the dial will show that rather than a false
 position.
 
-**Mode colors** match the status LED ring colors exactly, so the two always
-agree: OFF = grey, pump only = red, chiller only = blue, both = magenta. The
+**Mode colors**: OFF = grey, pump only = red, chiller only = blue, both = magenta. The
 color is applied to the Mode row in the table and to the mode readout beside the
 dial. While a mode change is being held, the dial also shows the switch position
 and a countdown to when it takes effect, and the table gains a `Pending mode`
-row with the reveal progress.
+row.
 
 Every row also shows the raw GPIO number and pin level next to its label (e.g.
 `Compressor  8=LOW`), read straight from `digitalRead()` so what you see is the
@@ -746,13 +711,7 @@ and precharge timeouts.
 - `BUZZER_POSITION_CLICK_MS` (40ms) and `BUZZER_MODE_START_MS` (500ms) are
   placeholders - check both are actually audible on the real buzzer element, and
   that 40ms is not so short it clicks indistinctly or so long it lags the switch.
-- `LED_COUNT` is set to 10 for the ring, but the physical LED count has not been
-  confirmed against the hardware - check it and adjust the one `#define`.
-- The ring no longer shows a latched fault. If that is wanted back, overlay it in
-  `updateStatusLeds()` rather than folding it into the mode patterns.
-- The LED animation tunables (crest count, sweep, chase step, brightnesses, tail,
-  colours) are untested on the bench - they were chosen to be gentle and need a
-  real eye on the ring.
+- `LED_BRIGHTNESS` and the flash times are untested on the bench.
 - `MODE_SWITCH_DELAY_MS` (3 s) is a judgement call. It is long enough that a
   switch bounce cannot reach the outputs, but it does mean a deliberate mode
   change has a visible dead time before anything happens.

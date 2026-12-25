@@ -215,9 +215,7 @@ function fmtMs(ms) {
   return h + 'h ' + (m - (h * 60)) + 'm';
 }
 
-// Mode colors match the status LED ring colors so the two always agree:
-// OFF=grey, pump only=red, chiller only=blue, both=magenta (red chase + blue
-// twinkle lit at the same time).
+// OFF=grey, pump only=red, chiller only=blue, both=magenta.
 var MODE_COLOR = {
   'OFF':           '#666666',
   'PUMP_ONLY':     '#c0392b',
@@ -490,8 +488,7 @@ function refresh() {
     }
     if (d.modeChangeRemainingMs > 0) {
       html += row('Pending mode', modeSpan(d.selectedMode) + ' in ' +
-                  fmtMs(d.modeChangeRemainingMs) +
-                  ' <span class="gpio">ring reveal ' + d.ledRevealCount + ' LEDs</span>');
+                  fmtMs(d.modeChangeRemainingMs));
     }
     html += row('State', d.state);
     html += row('Cap sequence', d.capSeq + ' (armed: ' + (d.capArmed ? 'yes' : 'no') + ')');
