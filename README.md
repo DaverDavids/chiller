@@ -41,8 +41,9 @@ What happens when the switch moves:
   timer can be wound up again. Moving the switch restarts those 2 minutes. This
   never starts a load that is off.
 - **Capacitor.** The compressor contacts close only after the capacitor has been
-  seen drained (at or below the lower level) and then charged (at or above the
-  upper level).
+  seen drained (at or below the lower level for a full second) and then charged
+  (at or above the upper level). The drain is the rest period between compressor
+  runs, so there is no separate timer. A lower drained level makes the rest longer.
 - **Capacitor fault.** If it does not charge within 30 seconds, the compressor is
   stopped and the fault stays until the switch is turned to Off or it is cleared
   on the web page, and for at least 5 seconds. The last fault stays listed under
@@ -58,9 +59,6 @@ What happens when the switch moves:
 - **Two switch positions at once.** Treated as Off, and reported as a wiring
   problem.
 
-There is **no minimum off time** between compressor runs beyond the capacitor
-drain and charge.
-
 `updateCompressor()` is the only function that writes the charge and compressor
 pins. Do not write them anywhere else.
 
@@ -75,7 +73,8 @@ Open `http://chiller.local/` or the device IP.
   through every compressor lockout.
 - **Capacitor voltage:** the live voltage and the two levels, saved in flash. The
   charging test charges the capacitor without closing the contacts, which is the
-  easy way to see what voltage it reaches before choosing the upper level.
+  easy way to see what voltage it reaches before choosing the upper level. "Last
+  drain took" is the measured rest between runs.
 - **Setup and diagnostics:** pump current cutoff, beep pitch, last fault, last
   restart and WiFi.
 
