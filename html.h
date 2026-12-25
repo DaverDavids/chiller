@@ -132,7 +132,7 @@ a{color:var(--act)}
 
 <section>
   <h2>Capacitor voltage</h2>
-  <p class="dim">The compressor starts after the capacitor drains to the lower level and then charges to the upper one.</p>
+  <p class="dim">The pump and compressor start only after the capacitor drains to the lower level. The compressor then also waits for it to charge to the upper one.</p>
   <div class="gauge"><div id="fill"></div>
     <div class="mark" id="mLow"><span></span></div><div class="mark" id="mHigh"><span></span></div></div>
   <p>Now <b id="capNow" class="num"></b> <span id="capDoing" class="dim"></span></p>
@@ -146,7 +146,7 @@ a{color:var(--act)}
 <details>
   <summary>Setup and diagnostics</summary>
   <h2>Time the capacitor</h2>
-  <p class="dim">How long it takes to drain is the wait between compressor runs. The compressor stays off during this.</p>
+  <p class="dim">How long it takes to drain is the wait before the pump or compressor can start again. Both stay off during this.</p>
   <p id="drainTime" class="num"></p>
   <p id="drainText" class="num"></p>
   <div class="save"><button type="button" class="main" id="drainBtn"></button><span class="msg err" id="drainWhy" role="status"></span></div>
@@ -227,9 +227,16 @@ function headline(s) {
   }
   if (!s.timer && !s.graceMs) return [MODES[s.mode], 'Waiting for the timer. Wind it to start.'];
   var parts = [];
-  if (s.mode & 1) parts.push(s.pump ? 'Pump on' : s.pumpTripped ? 'Pump stopped' : 'Pump off');
+  if (s.mode & 1) parts.push(pumpText(s));
   if (s.mode & 2) parts.push(compressorText(s));
   return [MODES[s.mode], parts.join('. ')];
+}
+function pumpText(s) {
+  if (s.pump) return 'Pump on';
+  if (s.fault) return 'Pump stopped by a fault';
+  if (s.pumpTripped || s.pumpSitsOut) return 'Pump stopped, current too high';
+  if (s.wantPump && (s.draining || s.stopping)) return 'Pump waiting for the capacitor to drain';
+  return 'Pump off';
 }
 function outputName(id) {
   for (var i = 0; i < OUTPUTS.length; i++) if (OUTPUTS[i][0] === id) return OUTPUTS[i][1];
@@ -244,15 +251,21 @@ function compressorText(s) {
   return 'Compressor off';
 }
 
+function pumpRetryText(s) {
+  return s.pumpSitsOut ? 'It stays off while the compressor runs. To try it again, turn the switch to another position and back.'
+    : 'It tries again once the current has been normal for 5 s and the capacitor has drained.';
+}
 function notes(s) {
   var n = [];
-  if (s.fault) n.push({ err: 1, title: 'Compressor fault', body: s.faultText + '. Turn the switch to Off, or clear it here.',
+  if (s.fault) n.push({ err: 1, title: 'Capacitor fault, pump and compressor stopped', body: s.faultText + '. Turn the switch to Off, or clear it here.',
     button: s.faultClearing ? 'Clearing' : 'Clear fault', off: s.faultClearing, click: function () { post('/api/clearfault'); } });
   if (s.switchFault) n.push({ err: 1, title: 'Switch wiring problem', body: 'Two positions read as on at the same time, so everything is held off.' });
   if (s.pumpTripped) n.push({ err: 1, title: 'Pump stopped: current too high',
-    body: 'Read ' + volts(s.pumpTripV) + ', the cutoff is ' + volts(s.pumpLimitV) + '. Trying again in ' + secs(s.pumpRetryMs) + '.' });
+    body: 'Read ' + volts(s.pumpTripV) + ', the cutoff is ' + volts(s.pumpLimitV) + '. ' + pumpRetryText(s) });
+  else if (s.pumpSitsOut) n.push({ err: 1, title: 'Pump is staying off',
+    body: 'Its current was too high (' + volts(s.pumpTripV) + '). ' + pumpRetryText(s) });
   if (s.slowDrain) n.push({ title: 'Capacitor is slow to drain',
-    body: 'It is at ' + volts(s.capV) + ' and must drop to ' + volts(s.capLowV) + ' before the compressor can start.' });
+    body: 'It is at ' + volts(s.capV) + ' and must drop to ' + volts(s.capLowV) + ' before anything can start.' });
   if (s.graceMs && s.mode) n.push({ title: 'Timer has run out', body: 'Everything stops in ' + span(s.graceMs) + '. Wind the timer to keep going.' });
   if (s.pumpLimitV === 0) n.push({ title: 'Pump current cutoff is off', body: 'It comes back on at the next restart.' });
   return n;
@@ -287,7 +300,7 @@ function rowText(id, s) {
     return (id === '5v' ? 'Pin switched low, ' : 'Testing, ') + 'stops in ' + secs(s.testMs);
   }
   if (id === 'compressor') return compressorText(s).replace('Compressor ', '').replace(/^./, function (c) { return c.toUpperCase(); });
-  if (id === 'pump' && s.pumpTripped) return 'Stopped, current too high';
+  if (id === 'pump') return pumpText(s).replace('Pump ', '').replace(/^./, function (c) { return c.toUpperCase(); });
   if (id === 'charge') return (s.charge ? 'On, ' : 'Off, ') + volts(s.capV);
   if (id === '5v') return 'Pin held high';
   if (id === 'lights') {
