@@ -157,6 +157,11 @@ a{color:var(--act)}
     <div class="field"><label for="volts">Cut pump above</label><input id="volts" type="number" inputmode="decimal" step="0.01" min="0" max="3.3" required><span class="unit">V</span></div>
     <div class="save"><button class="main">Save cutoff</button><button type="button" id="peakReset">Reset readings</button><span class="msg" role="status"></span></div>
   </form>
+  <h2>Light breathing</h2>
+  <form id="breathForm">
+    <div class="field"><label for="breath">One breath, in and out</label><input id="breath" type="number" inputmode="decimal" step="0.1" min="1" max="30" required><span class="unit">s</span></div>
+    <div class="save"><button class="main">Save pace</button><span class="msg" role="status"></span></div>
+  </form>
   <h2>Beep pitch</h2>
   <form id="buzzForm">
     <div class="field"><label for="hz">Pitch</label><input id="hz" type="number" inputmode="numeric" step="1" min="100" max="8000" required><span class="unit">Hz</span></div>
@@ -284,7 +289,7 @@ function rowText(id, s) {
   if (id === 'pump' && s.pumpTripped) return 'Stopped, current too high';
   if (id === 'charge') return (s.charge ? 'On, ' : 'Off, ') + volts(s.capV);
   if (id === '5v') return 'Pin held high';
-  if (id === 'lights') return s.mode || s.selected ? 'Flashing' : 'Off';
+  if (id === 'lights') return s.selected !== s.mode ? 'Blinking' : 'Breathing';
   return s[id] ? 'On' : 'Off';
 }
 
@@ -320,7 +325,7 @@ function render() {
     : 'Test one at a time. Wind the timer to test the pump or compressor.');
   OUTPUTS.forEach(function (o) {
     var row = o.row, testing = s.test === o[0], b = row.lastChild;
-    var lit = o[2] === 'lights' ? (s.mode || s.selected || testing) : o[2] ? s[o[2]] : testing;
+    var lit = o[2] === 'lights' ? true : o[2] ? s[o[2]] : testing;
     var bad = (o[0] === 'pump' && s.pumpTripped) || (o[0] === 'compressor' && s.fault);
     cls(row, 'row' + (bad ? ' bad' : lit ? ' on' : ''));
     text(row.querySelector('small'), row.warnUntil > Date.now() ? row.warn : rowText(o[0], s));
@@ -350,7 +355,7 @@ function render() {
   $('drainBtn').disabled = !timing && !!s.blocked.charge;
   text($('drainWhy'), timing ? '' : s.blocked.charge);
   fill('low', s.capLowV.toFixed(2)); fill('high', s.capHighV.toFixed(2));
-  fill('volts', s.pumpLimitV.toFixed(2)); fill('hz', s.buzzerHz);
+  fill('volts', s.pumpLimitV.toFixed(2)); fill('hz', s.buzzerHz); fill('breath', s.breathMs / 1000);
 
   text($('rail'), volts(s.railV)); text($('peak'), volts(s.railPeakV)); text($('trips'), '' + s.pumpTrips);
   text($('timer'), s.timer ? 'Closed, running' : 'Open, stopped');
@@ -360,7 +365,7 @@ function render() {
 
 // A field keeps what was typed until it is saved.
 function fill(id, v) { if (!edited[id] && $(id).value != v) $(id).value = v; }
-['low', 'high', 'volts', 'hz'].forEach(function (id) { $(id).oninput = function () { edited[id] = true; }; });
+['low', 'high', 'volts', 'hz', 'breath'].forEach(function (id) { $(id).oninput = function () { edited[id] = true; }; });
 
 function form(id, url, fields) {
   $(id).onsubmit = function (ev) {
@@ -377,6 +382,7 @@ function form(id, url, fields) {
 }
 form('capForm', '/api/capacitor', ['low', 'high']);
 form('pumpForm', '/api/pumplimit', ['volts']);
+form('breathForm', '/api/breath', ['breath']);
 form('buzzForm', '/api/buzzer', ['hz']);
 $('drainBtn').onclick = function () {
   post('/api/test', { name: S && S.test === 'charge' ? '' : 'charge' }).then(function (e) { if (e) text($('drainWhy'), e); });

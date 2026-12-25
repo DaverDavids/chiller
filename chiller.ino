@@ -9,7 +9,7 @@
     3  Chiller   compressor + condenser fan
     4  Both      pump + compressor + condenser fan
 
-  When the switch moves, the lights flash fast and the buzzer clicks straight
+  When the switch moves, the lights blink fast and the buzzer clicks straight
   away. The outputs follow MODE_DELAY_MS later, with a longer beep.
 
   loop() reads top to bottom: inputs -> mode -> lockouts -> outputs -> network.
@@ -64,10 +64,15 @@ const unsigned long COMPRESSOR_OFF_DELAY_MS = 5000; // switching back within thi
 const unsigned long PUMP_RETRY_MS        = 5000;   // rail must be clean this long after an overcurrent
 
 // =========================== LIGHTS AND BUZZER ===========================
-const uint8_t LED_BRIGHTNESS = 200;                // PWM duty while lit, 0-255
-const unsigned long LED_SELECTED_MS = 100;         // fast flash: selected, not on yet
-const unsigned long LED_ON_MS       = 500;         // slow flash: running
-const unsigned long LED_BLOCKED_MS  = 2000;        // one short blip per this: cannot run
+// The LEDs always breathe. Blinks take over briefly, then breathing resumes.
+const int LED_PWM_BITS = 12;                       // fine steps, so slow breathing looks smooth
+const int LED_BRIGHTNESS = 3200;                   // PWM duty at full brightness, 0-4095
+const unsigned long LED_BLINK_MS          = 100;   // blink on time = off time
+const int           LED_BLOCKED_BLINKS    = 3;     // selected but cannot run
+const unsigned long LED_BLOCKED_REPEAT_MS = 10000; // and again this often until it can
+const int BREATH_MS_MIN = 1000;
+const int BREATH_MS_MAX = 30000;
+const int DEFAULT_BREATH_MS = 5000;
 // tone() takes the lowest free LEDC channel and channels can share a timer in
 // pairs, so channel 4 keeps the buzzer from changing the LED PWM.
 const uint8_t LED_PWM_CHANNEL = 4;
@@ -135,6 +140,7 @@ int capLow    = DEFAULT_CAP_LOW;     // at or below: discharged, a start may beg
 int capHigh   = DEFAULT_CAP_HIGH;    // at or above: charged, the contacts may close
 int pumpLimit = DEFAULT_PUMP_LIMIT;  // rail reading that cuts the pump, 0 = off until reboot
 int buzzerHz  = 2000;
+int breathMs  = DEFAULT_BREATH_MS;   // one breath, in and out
 String wifiSsid, wifiPass;
 
 // Inputs
@@ -161,7 +167,7 @@ bool fanOn = false;
 bool compressorOn = false;
 bool charging = false;               // charge output is on
 bool toneOn = false;
-bool ledOn = false;
+int ledDuty = 0;
 
 // Compressor
 CompressorPhase compPhase = COMP_IDLE;
@@ -231,7 +237,7 @@ void setup() {
   pinMode(PIN_SWITCH_4, INPUT_PULLUP);
   analogReadResolution(12);
 
-  if (!ledcAttachChannel(PIN_LED, 5000, 8, LED_PWM_CHANNEL)) DBG("[LED] PWM attach failed\n");
+  if (!ledcAttachChannel(PIN_LED, 5000, LED_PWM_BITS, LED_PWM_CHANNEL)) DBG("[LED] PWM attach failed\n");
   ledcWrite(PIN_LED, 0);
 
   loadSettings();
@@ -553,20 +559,39 @@ void updateBuzzer() {
 }
 
 void updateLights() {
+  static bool wasBlocked = false;
+  static unsigned long blockedAt = 0;
+  static unsigned long breathStart = 0;
   unsigned long now = millis();
-  bool lit = false;
+
+  bool running = (wantPump && !pumpTripped) || (wantCompressor && !fault);
+  bool blocked = currentMode != MODE_OFF && !running;
+  if (blocked && !wasBlocked) blockedAt = now;
+  wasBlocked = blocked;
+
+  bool blinking = true;
+  unsigned long blinkTime = 0;
   if (activeTest == TEST_LIGHTS) {
-    lit = true;
+    blinkTime = 0;                                   // steady at full brightness
   } else if (currentMode != selectedMode) {
-    lit = ((now - selectedAt) / LED_SELECTED_MS) % 2 == 0;  // lit from the first moment
-  } else if (currentMode != MODE_OFF) {
-    bool running = (wantPump && !pumpTripped) || (wantCompressor && !fault);
-    lit = running ? (now / LED_ON_MS) % 2 == 0
-                  : now % LED_BLOCKED_MS < LED_SELECTED_MS;
+    blinkTime = now - selectedAt;                    // lit from the first moment
+  } else {
+    blinkTime = (now - blockedAt) % LED_BLOCKED_REPEAT_MS;
+    blinking = blocked && blinkTime < 2 * LED_BLINK_MS * LED_BLOCKED_BLINKS;
   }
-  if (lit == ledOn) return;
-  ledOn = lit;
-  ledcWrite(PIN_LED, lit ? LED_BRIGHTNESS : 0);
+
+  int duty;
+  if (blinking) {
+    duty = (blinkTime / LED_BLINK_MS) % 2 == 0 ? LED_BRIGHTNESS : 0;
+    breathStart = now;                               // breathing resumes from dark
+  } else {
+    float phase = (float)((now - breathStart) % breathMs) / breathMs;
+    float level = (1.0f - cosf(phase * 2.0f * PI)) / 2.0f;
+    duty = (int)(level * level * LED_BRIGHTNESS);    // squared: looks even to the eye
+  }
+  if (duty == ledDuty) return;
+  ledDuty = duty;
+  ledcWrite(PIN_LED, duty);
 }
 
 // ================================ SETTINGS ===============================
@@ -592,6 +617,7 @@ void loadSettings() {
   capHigh   = prefs.getInt("capchg", DEFAULT_CAP_HIGH);
   pumpLimit = prefs.getInt("adcmax", DEFAULT_PUMP_LIMIT);
   buzzerHz  = prefs.getInt("buzzerhz", 2000);
+  breathMs  = prefs.getInt("breathms", DEFAULT_BREATH_MS);
   prefs.end();
 
   if (!capLevelsValid(capLow, capHigh)) {
@@ -600,6 +626,7 @@ void loadSettings() {
   }
   if (pumpLimit <= 0 || pumpLimit > ADC_MAX) pumpLimit = DEFAULT_PUMP_LIMIT;
   if (buzzerHz < BUZZER_HZ_MIN || buzzerHz > BUZZER_HZ_MAX) buzzerHz = 2000;
+  if (breathMs < BREATH_MS_MIN || breathMs > BREATH_MS_MAX) breathMs = DEFAULT_BREATH_MS;
 }
 
 void saveInt(const char *key, int value) {
@@ -621,6 +648,7 @@ void registerRoutes() {
   server.on("/api/pumplimit", HTTP_POST, handleSetPumpLimit);
   server.on("/api/peakreset", HTTP_POST, []() { railPeak = 0; pumpTripCount = 0; sendOk(); });
   server.on("/api/buzzer", HTTP_POST, handleSetBuzzer);
+  server.on("/api/breath", HTTP_POST, handleSetBreath);
   server.onNotFound([]() {
     if (apMode) server.send(200, "text/html", PAGE_WIFI);   // captive portal probe
     else server.send(404, "text/plain", "Not found");
@@ -664,12 +692,12 @@ void handleStatus() {
     "\"fault\":%s,\"faultText\":\"%s\",\"faultClearing\":%s,\"faultAgoMs\":%lu,"
     "\"pumpTripped\":%s,\"pumpRetryMs\":%lu,\"pumpTrips\":%u,\"pumpTripV\":%.2f,"
     "\"pumpLimitV\":%.2f,\"railV\":%.2f,\"railAdc\":%d,\"railPeakV\":%.2f,"
-    "\"buzzerHz\":%d,\"uptimeMs\":%lu,\"reset\":\"%s\","
+    "\"buzzerHz\":%d,\"breathMs\":%d,\"uptimeMs\":%lu,\"reset\":\"%s\","
     "\"test\":\"%s\",\"testMs\":%lu,\"blocked\":{",
     selectedMode, currentMode,
     msLeft(currentMode != selectedMode, selectedAt, MODE_DELAY_MS), yn(switchFault),
     yn(timerOn), msLeft(graceActive, graceStart, TIMER_GRACE_MS),
-    yn(pumpOn), yn(compressorOn), yn(fanOn), yn(charging), yn(toneOn), yn(ledOn),
+    yn(pumpOn), yn(compressorOn), yn(fanOn), yn(charging), yn(toneOn), yn(ledDuty > 0),
     yn(wantPump), yn(wantCompressor),
     compPhase, compressorOn ? now - runStart : 0UL, yn(stopping),
     max(msLeft(stopping, stopStart, COMPRESSOR_OFF_DELAY_MS), msLeft(stopping, runStart, COMPRESSOR_MIN_RUN_MS)),
@@ -679,7 +707,7 @@ void handleStatus() {
     yn(fault), faultText, yn(faultClearRequested), faultText[0] ? now - faultAt : 0UL,
     yn(pumpTripped), msLeft(pumpTripped, pumpTripAt, PUMP_RETRY_MS), pumpTripCount, toVolts(pumpTripAdc),
     toVolts(pumpLimit), toVolts(railAdc), railAdc, toVolts(railPeak),
-    buzzerHz, now, resetReason(),
+    buzzerHz, breathMs, now, resetReason(),
     TESTS[activeTest].name, msLeft(activeTest != TEST_NONE, testStart, TESTS[activeTest].durationMs));
 
   for (int t = TEST_NONE + 1; t < TEST_COUNT; t++) {
@@ -744,6 +772,14 @@ void handleSetBuzzer() {
   buzzerHz = hz;
   saveInt("buzzerhz", buzzerHz);
   if (toneOn) tone(PIN_BUZZER, buzzerHz);
+  sendOk();
+}
+
+void handleSetBreath() {
+  int ms = (int)(server.arg("breath").toFloat() * 1000 + 0.5f);
+  if (ms < BREATH_MS_MIN || ms > BREATH_MS_MAX) return sendError("Enter a time from 1 to 30 seconds");
+  breathMs = ms;
+  saveInt("breathms", breathMs);
   sendOk();
 }
 
