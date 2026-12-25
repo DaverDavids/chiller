@@ -115,7 +115,7 @@ const TestInfo TESTS[TEST_COUNT] = {
   { "pump",       10000, true  },
   { "fan",        10000, false },
   { "compressor", 60000, true  },  // includes the time spent charging
-  { "charge",     30000, true  },
+  { "charge",     30000, false },  // contacts stay open, so no timer needed
   { "buzzer",     2000,  false },
   { "lights",     5000,  false },
   { "5v",         5000,  false },
@@ -175,6 +175,7 @@ bool capLowSeen = false;             // charge output off and reading at or belo
 unsigned long capLowSince = 0;
 bool drainTiming = false;            // measuring how long the capacitor takes to drain
 unsigned long drainTimingStart = 0;
+int drainFromAdc = 0;                // reading when charging stopped
 unsigned long lastDrainMs = 0;
 
 // Compressor fault: latched until cleared on purpose
@@ -412,8 +413,9 @@ bool updateDrain() {
   bool drained = low && millis() - capLowSince >= DRAINED_STEADY_MS;
 
   if (charging) {
-    drainTiming = true;
+    drainTiming = capAdc > capLow;
     drainTimingStart = millis();
+    drainFromAdc = capAdc;
   } else if (drainTiming && drained) {
     drainTiming = false;
     lastDrainMs = capLowSince - drainTimingStart;
@@ -657,7 +659,7 @@ void handleStatus() {
     "\"pump\":%s,\"compressor\":%s,\"fan\":%s,\"charge\":%s,\"buzzer\":%s,\"lights\":%s,"
     "\"wantPump\":%s,\"wantCompressor\":%s,"
     "\"phase\":%d,\"runMs\":%lu,\"stopping\":%s,\"stopMs\":%lu,\"draining\":%s,\"slowDrain\":%s,"
-    "\"drainMs\":%lu,\"lastDrainMs\":%lu,"
+    "\"drainMs\":%lu,\"lastDrainMs\":%lu,\"drainFromV\":%.2f,"
     "\"capV\":%.2f,\"capAdc\":%d,\"capLowV\":%.2f,\"capHighV\":%.2f,"
     "\"fault\":%s,\"faultText\":\"%s\",\"faultClearing\":%s,\"faultAgoMs\":%lu,"
     "\"pumpTripped\":%s,\"pumpRetryMs\":%lu,\"pumpTrips\":%u,\"pumpTripV\":%.2f,"
@@ -672,7 +674,7 @@ void handleStatus() {
     compPhase, compressorOn ? now - runStart : 0UL, yn(stopping),
     max(msLeft(stopping, stopStart, COMPRESSOR_OFF_DELAY_MS), msLeft(stopping, runStart, COMPRESSOR_MIN_RUN_MS)),
     yn(draining), yn(draining && now - drainStart >= DISCHARGE_WARN_MS),
-    drainTiming && !charging ? now - drainTimingStart : 0UL, lastDrainMs,
+    drainTiming && !charging ? now - drainTimingStart : 0UL, lastDrainMs, toVolts(drainFromAdc),
     toVolts(capAdc), capAdc, toVolts(capLow), toVolts(capHigh),
     yn(fault), faultText, yn(faultClearRequested), faultText[0] ? now - faultAt : 0UL,
     yn(pumpTripped), msLeft(pumpTripped, pumpTripAt, PUMP_RETRY_MS), pumpTripCount, toVolts(pumpTripAdc),
