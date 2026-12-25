@@ -9,7 +9,7 @@
     3  Chiller   compressor + condenser fan
     4  Both      pump + compressor + condenser fan
 
-  When the switch moves, the lights pulse and the buzzer clicks straight
+  When the switch moves, the lights go to full and the buzzer clicks straight
   away. The outputs follow MODE_DELAY_MS later, with a longer beep.
 
   loop() reads top to bottom: inputs -> mode -> lockouts -> outputs -> network.
@@ -562,6 +562,7 @@ void updateBuzzer() {
   }
 }
 
+// Switch just moved:          full brightness until the mode takes effect and beeps
 // Off:                        breathe at the idle pace
 // Selected, not running yet:  pulse between 40% and 100%, never dark
 // Running:                    breathe at the faster running pace
@@ -581,16 +582,17 @@ void updateLights() {
   unsigned long blinkTime = (now - problemAt) % LED_FAULT_REPEAT_MS;
 
   bool running = pumpOn || compressorOn;
-  bool changing = selectedMode != currentMode;
 
   int duty;
-  if (activeTest == TEST_LIGHTS) {
+  if (activeTest == TEST_LIGHTS || selectedMode != currentMode) {
     duty = LED_FULL;
+    phase = 0.5f;                     // breathing carries on from full brightness
   } else if (problem && blinkTime < 2 * LED_BLINK_MS * LED_FAULT_BLINKS) {
     duty = (blinkTime / LED_BLINK_MS) % 2 == 0 ? LED_FULL : 0;
-  } else if (selectedMode != MODE_OFF && (changing || !running)) {
-    duty = ((now - selectedAt) / LED_PULSE_MS) % 2 == 0 ? LED_FULL : LED_LOW;
-    phase = 0.5f;                     // breathing takes over from full brightness
+  } else if (currentMode != MODE_OFF && !running) {
+    // Starts with the low half, so the end of full brightness is easy to see.
+    duty = ((now - selectedAt - MODE_DELAY_MS) / LED_PULSE_MS) % 2 == 0 ? LED_LOW : LED_FULL;
+    phase = 0.5f;
   } else {
     phase += (float)elapsed / (running ? runBreathMs : idleBreathMs);
     phase -= floorf(phase);

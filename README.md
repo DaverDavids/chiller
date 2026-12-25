@@ -16,14 +16,15 @@ happening and tests each output.
 
 What happens when the switch moves:
 
-1. **Straight away:** a click, and the lights pulse.
+1. **Straight away:** a click, and the lights go to full brightness.
 2. **2 seconds later** (`MODE_DELAY_MS`): the outputs change, with a beep. The
    compressor contacts close once the capacitor has charged.
 
 | Lights | Meaning |
 |---|---|
 | breathing slowly | off |
-| pulsing between 40% and 100% | position selected, nothing running yet (also while the timer is off or the capacitor drains) |
+| steady at full brightness | switch moved, until the mode takes effect with a beep |
+| pulsing between 40% and 100% | mode in effect, nothing running yet (also while the timer is off or the capacitor drains) |
 | breathing faster | running |
 | 3 quick blinks every 10 seconds | compressor fault or pump cutoff |
 
